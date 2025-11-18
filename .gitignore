@@ -1,0 +1,47 @@
+# Node / JS
+node_modules/
+**/node_modules/
+dist/
+build/
+.cache/
+.vite/
+.next/
+out/
+.eslintcache
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+.eggs/
+venv/
+env/
+ENV/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Environment
+.env
+.env.*
+*.env.local
+*.env.development
+*.env.production
+
+# Logs
+logs/
+*.log
+debug.log
+
+# Temp
+tmp/
+temp/
+*.pid
+

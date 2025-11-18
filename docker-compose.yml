@@ -1,0 +1,73 @@
+```yaml
+version: '3.8'
+
+services:
+  postgres:
+    image: postgres:15
+    environment:
+      POSTGRES_DB: clv_shopping_db
+      POSTGRES_USER: clvuser
+      POSTGRES_PASSWORD: clvpassword
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./database/schema.sql:/docker-entrypoint-initdb.d/schema.sql
+
+  backend:
+    build: ./backend
+    ports:
+      - "5000:5000"
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: clv_shopping_db
+      DB_USER: clvuser
+      DB_PASSWORD: clvpassword
+      ML_SERVICE_URL: http://ml-service:5001
+    depends_on:
+      - postgres
+    command: npm run dev
+
+  ml-service:
+    build: ./ml-service
+    ports:
+      - "5001:5001"
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: clv_shopping_db
+      DB_USER: clvuser
+      DB_PASSWORD: clvpassword
+      FLASK_PORT: 5001
+    depends_on:
+      - postgres
+    command: python src/app.py
+
+  scheduler:
+    build: ./ml-service
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: clv_shopping_db
+      DB_USER: clvuser
+      DB_PASSWORD: clvpassword
+      BATCH_SCHEDULE_HOURS: 24
+    depends_on:
+      - postgres
+      - ml-service
+    command: python src/scheduler.py
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "3000:3000"
+    environment:
+      REACT_APP_API_URL: http://localhost:5000/api
+    depends_on:
+      - backend
+    command: npm start
+
+volumes:
+  postgres_data:
+```
