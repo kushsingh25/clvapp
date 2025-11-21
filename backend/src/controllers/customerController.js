@@ -1,12 +1,16 @@
-
 const Customer = require('../models/Customer');
 
 exports.createCustomer = async (req, res, next) => {
   try {
-    const { name, email } = req.body;
+    const { name, email, password } = req.body;
     
-    if (!name || !email) {
-      return res.status(400).json({ error: 'Name and email are required' });
+    if (!name || !email || !password) {
+      return res.status(400).json({ error: 'Name, email, and password are required' });
+    }
+
+    // Check password length
+    if (password.length < 6) {
+      return res.status(400).json({ error: 'Password must be at least 6 characters long' });
     }
 
     const existing = await Customer.findByEmail(email);
@@ -14,8 +18,28 @@ exports.createCustomer = async (req, res, next) => {
       return res.status(400).json({ error: 'Email already exists' });
     }
 
-    const customer = await Customer.create(name, email);
+    const customer = await Customer.create(name, email, password);
     res.status(201).json(customer);
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.loginCustomer = async (req, res, next) => {
+  try {
+    const { email, password } = req.body;
+    
+    if (!email || !password) {
+      return res.status(400).json({ error: 'Email and password are required' });
+    }
+
+    const customer = await Customer.verifyPassword(email, password);
+    
+    if (!customer) {
+      return res.status(401).json({ error: 'Invalid email or password' });
+    }
+
+    res.json(customer);
   } catch (error) {
     next(error);
   }
@@ -59,4 +83,3 @@ exports.getCustomerByEmail = async (req, res, next) => {
     next(error);
   }
 };
-

@@ -1,0 +1,758 @@
+┌─────────────┐     ┌─────────────┐     ┌─────────────┐     ┌─────────────┐
+│   Frontend  │────▶│   Backend   │────▶│ ML Service  │     │  Database   │
+│   (React)   │     │  (Node.js)  │     │  (Python)   │     │ (PostgreSQL)│
+│  Port 3000  │     │  Port 5000  │     │  Port 5001  │     │  Port 5432  │
+└─────────────┘     └─────────────┘     └─────────────┘     └─────────────┘
+                           │                   │                   │
+                           └───────────────────┴───────────────────┘
+                                    All connect to Database
+
+
+
+customers       → id, name, email, password_hash, created_at
+products        → id, name, description, price, stock, created_at
+purchases       → id, customer_id, product_id, quantity, amount, purchase_date
+clv_predictions → id, customer_id, recency, frequency, monetary, rfm_score, 
+                  r_score, f_score, m_score, predicted_transactions, 
+                  predicted_avg_value, predicted_clv, confidence, is_reliable
+```
+
+---
+
+## 🚀 FLOW 1: NEW USER REGISTRATION
+
+### Step 1: User Opens App
+```
+User opens browser → http://localhost:3000
+        ↓
+React loads App.jsx
+        ↓
+App.jsx renders <Router> with routes:
+  - "/" → <ProductList />
+  - "/profile" → <CustomerProfile />
+  - "/admin" → <Dashboard />
+        ↓
+ProductList.jsx loads
+        ↓
+Checks localStorage.getItem('customerId')
+        ↓
+If NULL → showLogin = true → Shows Register/Login form
+If EXISTS → showLogin = false → Shows shopping page
+```
+
+### Step 2: User Clicks "Register" Tab
+```
+User fills form:
+  - Name: "Kush Singh"
+  - Email: "kush@gmail.com"
+  - Password: "password123"
+        ↓
+Clicks "Create Account" button
+        ↓
+handleAuth() function runs in ProductList.jsx
+        ↓
+Since isRegistering = true:
+  createCustomer({ name, email, password }) is called
+```
+
+### Step 3: API Call - Create Customer
+```
+Frontend (ProductList.jsx)
+        ↓
+api.js → POST /customers with { name, email, password }
+        ↓
+Backend receives at:
+  routes/customers.js → router.post('/', customerController.createCustomer)
+        ↓
+controllers/customerController.js → createCustomer()
+  - Validates: name, email, password all provided?
+  - Checks: password.length >= 6?
+  - Checks: Does email already exist?
+        ↓
+models/Customer.js → Customer.create(name, email, password)
+  - bcrypt.hash(password, 10) → Creates password_hash
+  - INSERT INTO customers (name, email, password_hash) VALUES (...)
+        ↓
+PostgreSQL stores:
+  customers table: { id: 1, name: "Kush Singh", email: "kush@gmail.com", password_hash: "$2b$10$..." }
+        ↓
+Returns: { id: 1, name: "Kush Singh", email: "kush@gmail.com", created_at: "..." }
+        ↓
+Backend sends response to Frontend
+        ↓
+Frontend stores in localStorage:
+  - customerId = 1
+  - customerEmail = "kush@gmail.com"
+  - customerName = "Kush Singh"
+        ↓
+setShowLogin(false) → Shows shopping page
+        ↓
+Alert: "Registration successful!"
+```
+
+---
+
+## 🔐 FLOW 2: EXISTING USER LOGIN
+
+### Step 1: User Clicks "Login" Tab
+```
+User fills form:
+  - Email: "kush@gmail.com"
+  - Password: "password123"
+        ↓
+Clicks "Login" button
+        ↓
+handleAuth() function runs
+        ↓
+Since isRegistering = false:
+  loginCustomer({ email, password }) is called
+```
+
+### Step 2: API Call - Verify Login
+```
+Frontend (ProductList.jsx)
+        ↓
+api.js → POST /customers/login with { email, password }
+        ↓
+Backend receives at:
+  routes/customers.js → router.post('/login', customerController.loginCustomer)
+        ↓
+controllers/customerController.js → loginCustomer()
+        ↓
+models/Customer.js → Customer.verifyPassword(email, password)
+  - Finds customer by email
+  - bcrypt.compare(password, stored_hash)
+  - If match → Returns customer data
+  - If no match → Returns null
+        ↓
+If null → 401 "Invalid email or password"
+If valid → Returns { id, name, email, created_at }
+        ↓
+Frontend stores in localStorage (same as registration)
+        ↓
+Shows shopping page
+```
+
+---
+
+## 🛒 FLOW 3: VIEWING PRODUCTS
+
+### Step 1: Products Load
+```
+ProductList.jsx mounts
+        ↓
+useEffect() runs fetchProducts()
+        ↓
+api.js → GET /products
+        ↓
+Backend: routes/products.js → productController.getAllProducts()
+        ↓
+models/Product.js → Product.findAll()
+  - SELECT * FROM products WHERE stock > 0 ORDER BY name
+        ↓
+PostgreSQL returns all 10 products
+        ↓
+Backend sends array to Frontend
+        ↓
+setProducts(response.data)
+        ↓
+React renders ProductCard for each product:
+  - Laptop - $999.99 - Stock: 50
+  - Smartphone - $699.99 - Stock: 100
+  - etc...
+```
+
+---
+
+## 🛍️ FLOW 4: ADDING TO CART & CHECKOUT
+
+### Step 1: Add to Cart
+```
+User clicks "Add to Cart" on Headphones
+        ↓
+ProductCard.jsx → onAddToCart(product)
+        ↓
+ProductList.jsx → addToCart(product)
+  - Checks if product already in cart
+  - If yes → Increase quantity
+  - If no → Add new item with quantity: 1
+        ↓
+setCart([...cart, { ...product, quantity: 1 }])
+setCartOpen(true) → Cart sidebar opens
+        ↓
+Cart.jsx renders with item list
+```
+
+### Step 2: Checkout
+```
+User clicks "Checkout" button
+        ↓
+Cart.jsx → onCheckout()
+        ↓
+ProductList.jsx → handleCheckout()
+        ↓
+For each item in cart:
+  createPurchase({ customer_id, product_id, quantity })
+```
+
+### Step 3: API Call - Create Purchase
+```
+Frontend → POST /purchases
+        ↓
+Backend: routes/purchases.js → purchaseController.createPurchase()
+        ↓
+controllers/purchaseController.js:
+  1. Verify customer exists → Customer.findById(customer_id)
+  2. Verify product exists → Product.findById(product_id)
+  3. Check stock available → product.stock >= quantity?
+  4. Calculate amount = product.price × quantity
+        ↓
+models/Purchase.js → Purchase.create()
+  - INSERT INTO purchases (customer_id, product_id, quantity, amount, purchase_date)
+        ↓
+models/Product.js → Product.updateStock()
+  - UPDATE products SET stock = stock - quantity WHERE id = product_id
+        ↓
+PostgreSQL stores:
+  purchases: { id: 1, customer_id: 1, product_id: 3, quantity: 2, amount: 399.98, purchase_date: "2025-11-21" }
+  products: { id: 3, stock: 198 } (was 200, now 198)
+        ↓
+Backend returns success
+        ↓
+Frontend:
+  - setCart([]) → Empties cart
+  - setCartOpen(false) → Closes cart
+  - fetchProducts() → Refreshes product list (updated stock)
+  - Alert: "Purchase successful!"
+```
+
+---
+
+## 👤 FLOW 5: VIEWING PROFILE PAGE
+
+### Step 1: Navigate to Profile
+```
+User clicks "Profile" in navbar
+        ↓
+React Router → /profile → <CustomerProfile />
+        ↓
+CustomerProfile.jsx mounts
+        ↓
+Gets customerId from localStorage
+        ↓
+fetchCustomer() runs
+```
+
+### Step 2: Load Customer Data
+```
+api.js → GET /customers/1
+        ↓
+Backend: customerController.getCustomer()
+        ↓
+models/Customer.js → Customer.findById(1)
+  - SELECT id, name, email, created_at FROM customers WHERE id = 1
+        ↓
+Returns customer info
+        ↓
+Frontend renders:
+  - Avatar with initials
+  - "Kush Singh"
+  - "kush@gmail.com"
+  - "Member since 11/20/2025"
+```
+
+### Step 3: Load Purchase History
+```
+CustomerProfile renders <PurchaseHistory customerId={1} />
+        ↓
+PurchaseHistory.jsx mounts
+        ↓
+fetchPurchases() runs
+        ↓
+api.js → GET /purchases/customer/1
+        ↓
+Backend: purchaseController.getCustomerPurchases()
+        ↓
+models/Purchase.js → Purchase.findByCustomerId(1)
+  - SELECT p.*, pr.name as product_name, pr.price as product_price
+    FROM purchases p
+    JOIN products pr ON p.product_id = pr.id
+    WHERE p.customer_id = 1
+    ORDER BY p.purchase_date DESC
+        ↓
+Returns array of purchases with product names
+        ↓
+Frontend renders:
+  - "Purchase History (4 purchases)"
+  - Headphones - November 21, 2025 - $399.98
+  - Headphones - November 20, 2025 - $199.99
+  - Monitor - November 20, 2025 - $449.99
+  - Headphones - November 20, 2025 - $199.99
+```
+
+### Step 4: Load CLV Insights
+```
+CustomerProfile renders <CLVInsights customerId={1} />
+        ↓
+CLVInsights.jsx mounts
+        ↓
+fetchCLV() runs
+        ↓
+api.js → GET /analytics/clv/1
+        ↓
+Backend: analyticsController.getCLVPrediction()
+```
+
+---
+
+## 🤖 FLOW 6: CLV PREDICTION (The Machine Learning Part!)
+
+### Step 1: Backend Fetches Purchase Data
+```
+controllers/analyticsController.js → getCLVPrediction()
+        ↓
+models/Purchase.js → Purchase.getCustomerPurchaseData(1)
+  - SELECT customer_id, purchase_date, amount
+    FROM purchases
+    WHERE customer_id = 1
+    ORDER BY purchase_date ASC
+        ↓
+Returns: [
+  { customer_id: 1, purchase_date: "2025-11-20", amount: 199.99 },
+  { customer_id: 1, purchase_date: "2025-11-20", amount: 449.99 },
+  { customer_id: 1, purchase_date: "2025-11-20", amount: 199.99 },
+  { customer_id: 1, purchase_date: "2025-11-21", amount: 399.98 }
+]
+```
+
+### Step 2: Backend Calls ML Service
+```
+Backend → POST http://localhost:5001/predict/clv
+  Body: { customer_id: 1, purchases: [...] }
+        ↓
+ML Service receives at:
+  app.py → @app.route('/predict/clv')
+        ↓
+predict_clv() function runs
+```
+
+### Step 3: ML Service - Data Preparation
+```
+models/pretrained_clv_predictor.py → PretrainedCLVPredictor.predict_clv()
+        ↓
+utils/data_processor.py → prepare_purchase_data(purchases)
+  - Converts list to pandas DataFrame
+  - Parses dates
+  - Converts amounts to numeric
+        ↓
+DataFrame:
+  customer_id | purchase_date | amount
+  1           | 2025-11-20    | 199.99
+  1           | 2025-11-20    | 449.99
+  1           | 2025-11-20    | 199.99
+  1           | 2025-11-21    | 399.98
+```
+
+### Step 4: ML Service - RFM Calculation
+```
+models/rfm_calculator.py → RFMCalculator.calculate_for_customer()
+        ↓
+utils/data_processor.py → create_rfm_dataframe()
+  - Groups by customer_id
+  - Calculates:
+    - Recency = Days since last purchase (today - max(purchase_date))
+    - Frequency = Count of purchases
+    - Monetary = Mean of amounts
+        ↓
+RFM Values:
+  - Recency: 0 days (purchased today)
+  - Frequency: 4 purchases
+  - Monetary: $312.49 average
+        ↓
+calculate_rfm_scores() → Assigns 1-5 scores
+  - R_Score: 5 (very recent)
+  - F_Score: 5 (many purchases)
+  - M_Score: 4 (good spending)
+        ↓
+assign_segment() → Determines customer segment
+  - R=5, F=5, M=4 → "Champions" or "Loyal Customers"
+```
+
+### Step 5: ML Service - Lifetimes Data Preparation
+```
+utils/data_processor.py → create_lifetimes_dataframe()
+        ↓
+Calculates for each customer:
+  - frequency: Number of repeat purchases (total - 1) = 3
+  - recency: Days between first and last purchase = 1
+  - T: Days since first purchase until today = 1
+  - monetary_value: Average order value = $312.49
+```
+
+### Step 6: ML Service - BG/NBD Model Prediction
+```
+Loads pre-trained model:
+  pretrained_models/bgf_model.pkl
+        ↓
+BetaGeoFitter (BG/NBD Model)
+  - Predicts: "How many purchases will this customer make in the next X months?"
+  - Uses: frequency, recency, T values
+        ↓
+bgf.conditional_expected_number_of_purchases_up_to_time(
+  t = 90 days (3 months),
+  frequency = 3,
+  recency = 1,
+  T = 1
+)
+        ↓
+Returns: predicted_transactions = 2.5 (expected purchases in next 3 months)
+```
+
+### Step 7: ML Service - Gamma-Gamma Model Prediction
+```
+Loads pre-trained model:
+  pretrained_models/ggf_model.pkl
+        ↓
+GammaGammaFitter
+  - Predicts: "What will be the average order value?"
+  - Uses: frequency, monetary_value
+        ↓
+ggf.conditional_expected_average_profit(
+  frequency = 3,
+  monetary_value = 312.49
+)
+        ↓
+Returns: predicted_avg_value = $285.00 (expected average order)
+```
+
+### Step 8: ML Service - CLV Calculation
+```
+CLV = predicted_transactions × predicted_avg_value
+CLV = 2.5 × $285.00 = $712.50
+        ↓
+Determines confidence:
+  - 4 purchases → "Low" confidence
+  - 5-9 purchases → "Medium" confidence
+  - 10+ purchases → "High" confidence
+        ↓
+Returns complete result:
+{
+  customer_id: 1,
+  recency: 0,
+  frequency: 4,
+  monetary: 312.49,
+  r_score: 5,
+  f_score: 5,
+  m_score: 4,
+  rfm_score: "554",
+  segment: "Loyal Customers",
+  predicted_transactions: 2.5,
+  predicted_avg_value: 285.00,
+  predicted_clv: 712.50,
+  prediction_period_months: 3,
+  confidence: "Low",
+  is_reliable: false,
+  purchase_count: 4,
+  message: "Early prediction using pre-trained model..."
+}
+```
+
+### Step 9: Backend Stores Prediction
+```
+Backend receives ML Service response
+        ↓
+models/CLVPrediction.js → CLVPrediction.upsert(data)
+  - INSERT INTO clv_predictions (...) VALUES (...)
+    ON CONFLICT (customer_id) DO UPDATE SET ...
+        ↓
+PostgreSQL stores/updates prediction
+        ↓
+Backend sends response to Frontend
+        ↓
+CLVInsights.jsx renders:
+  - Predicted CLV: $712.50
+  - Customer Segment: "Loyal Customers"
+  - RFM Analysis: R=5, F=5, M=4
+  - Confidence: Low
+```
+
+---
+
+## 📊 FLOW 7: ADMIN DASHBOARD
+
+### Step 1: Navigate to Admin
+```
+User clicks "Admin" in navbar
+        ↓
+React Router → /admin → <Dashboard />
+        ↓
+Dashboard.jsx mounts
+        ↓
+fetchData() runs → Parallel API calls:
+  1. getAllCustomers()
+  2. getDashboard()
+```
+
+### Step 2: Load All Customers
+```
+api.js → GET /customers
+        ↓
+Backend: customerController.getAllCustomers()
+        ↓
+models/Customer.js → Customer.getWithCLV()
+  - SELECT c.*, cp.rfm_score, cp.predicted_clv, cp.confidence, ...
+    FROM customers c
+    LEFT JOIN clv_predictions cp ON c.id = cp.customer_id
+    ORDER BY cp.predicted_clv DESC NULLS LAST
+        ↓
+Returns customers with their CLV data joined
+        ↓
+Dashboard renders <CustomerList customers={...} />
+  - Table with: Name, Email, Segment, RFM Score, CLV, Confidence
+```
+
+### Step 3: Load Dashboard Analytics
+```
+api.js → GET /analytics/dashboard
+        ↓
+Backend: analyticsController.getDashboard()
+        ↓
+models/CLVPrediction.js → CLVPrediction.findAll()
+  - SELECT * FROM clv_predictions ORDER BY predicted_clv DESC
+        ↓
+Backend calculates:
+  - total_customers: COUNT
+  - total_predicted_clv: SUM of all CLVs
+  - average_clv: total / count
+  - segments: {
+      champions: COUNT where rfm_score includes "555",
+      loyal: COUNT where r >= 4 AND f >= 4,
+      at_risk: COUNT where r <= 2 AND f >= 4,
+      hibernating: COUNT where r <= 2 AND f <= 2
+    }
+  - top_customers: First 10 by CLV
+        ↓
+Returns analytics data
+        ↓
+Dashboard renders <Analytics dashboardData={...} />
+  - Cards: Total Customers, Total CLV, Average CLV
+  - Pie Chart: Customer Segments Distribution
+  - Bar Chart: Segment Breakdown
+  - Table: Top 10 Customers
+```
+
+---
+
+## 🔄 FLOW 8: BATCH UPDATE CLV
+
+### Step 1: Admin Clicks "Batch Update CLV"
+```
+Dashboard.jsx → handleBatchUpdate()
+        ↓
+Confirm dialog: "This will recalculate CLV for all customers. Continue?"
+        ↓
+api.js → POST /analytics/batch/update
+        ↓
+Backend: analyticsController.triggerBatchUpdate()
+        ↓
+Backend → POST http://localhost:5001/batch/update
+        ↓
+ML Service: app.py → @app.route('/batch/update')
+```
+
+### Step 2: ML Service Batch Processing
+```
+models/model_trainer.py → ModelTrainer.batch_update_predictions()
+        ↓
+utils/database.py → get_all_customer_ids()
+  - SELECT DISTINCT customer_id FROM purchases
+  - Returns: [1, 2, 3, 5, 12]
+        ↓
+utils/database.py → fetch_all_purchases()
+  - SELECT customer_id, purchase_date, amount FROM purchases
+  - Returns all purchases for all customers
+        ↓
+For EACH customer_id:
+  1. Filter purchases for this customer
+  2. predictor.predict_clv(customer_id, purchases)
+  3. save_clv_prediction(prediction) → Updates database
+        ↓
+Returns: {
+  status: "success",
+  total_customers: 5,
+  updated: 4,
+  skipped: 1,
+  message: "Successfully updated 4 predictions, skipped 1"
+}
+        ↓
+Frontend refreshes dashboard data
+        ↓
+Alert: "Batch update completed successfully!"
+```
+
+---
+
+## 🗑️ FLOW 9: RESET ALL DATA
+
+### Step 1: Admin Clicks "Reset All Data"
+```
+Dashboard.jsx → handleResetData()
+        ↓
+3 confirmation dialogs (safety)
+  - "Are you absolutely sure?"
+  - "FINAL CONFIRMATION"
+  - Prompt: Type "DELETE ALL DATA"
+        ↓
+fetch → POST /analytics/reset-data
+        ↓
+Backend: analyticsController.resetAllData()
+```
+
+### Step 2: Database Reset
+```
+PostgreSQL executes:
+  1. TRUNCATE TABLE clv_predictions CASCADE
+  2. TRUNCATE TABLE purchases CASCADE
+  3. TRUNCATE TABLE customers CASCADE
+  4. UPDATE products SET stock = CASE 
+       WHEN name = 'Laptop' THEN 50
+       WHEN name = 'Smartphone' THEN 100
+       ... (resets all stock)
+     END
+        ↓
+Returns: {
+  status: "success",
+  data: {
+    customers: 0,
+    purchases: 0,
+    predictions: 0,
+    products: [...with reset stock]
+  }
+}
+        ↓
+Frontend refreshes
+        ↓
+Alert: "All data has been reset!"
+```
+
+---
+
+## 🔒 FLOW 10: LOGOUT
+
+### Step 1: User Clicks Logout
+```
+Navbar.jsx or CustomerProfile.jsx → handleLogout()
+        ↓
+localStorage.removeItem('customerId')
+localStorage.removeItem('customerEmail')
+localStorage.removeItem('customerName')
+        ↓
+window.location.href = '/' OR navigate('/')
+        ↓
+Page reloads
+        ↓
+ProductList.jsx mounts
+        ↓
+customerId = localStorage.getItem('customerId') → NULL
+        ↓
+showLogin = true → Shows Register/Login form
+```
+
+---
+
+## 📈 THE ML MODELS EXPLAINED
+
+### BG/NBD Model (Beta Geometric/Negative Binomial Distribution)
+```
+Purpose: Predicts WHEN and HOW MANY purchases a customer will make
+
+Inputs:
+  - frequency: How many repeat purchases
+  - recency: When was last purchase relative to first
+  - T: How long has customer been with us
+
+Outputs:
+  - Expected number of purchases in next X days
+  - Probability customer is still "alive" (not churned)
+
+Example:
+  Customer A: freq=10, recency=5 days, T=100 days → Active buyer, predicts 15 purchases/year
+  Customer B: freq=2, recency=90 days, T=100 days → Probably churned, predicts 1 purchase/year
+```
+
+### Gamma-Gamma Model
+```
+Purpose: Predicts AVERAGE ORDER VALUE for a customer
+
+Inputs:
+  - frequency: Number of purchases
+  - monetary_value: Historical average order value
+
+Outputs:
+  - Expected average order value for future purchases
+
+Example:
+  Customer A: freq=10, avg=$100 → Predicts stable $95-105 average
+  Customer B: freq=2, avg=$500 → Less certainty, predicts $400-600 range
+```
+
+### RFM Segmentation
+```
+R (Recency): Days since last purchase
+  - Score 5: Very recent (0-7 days)
+  - Score 1: Long ago (90+ days)
+
+F (Frequency): Number of purchases
+  - Score 5: Many purchases (10+)
+  - Score 1: Few purchases (1-2)
+
+M (Monetary): Average order value
+  - Score 5: High spender ($500+)
+  - Score 1: Low spender ($50-)
+
+Segments based on scores:
+  - Champions: R=5, F=5, M=5 → Best customers!
+  - Loyal: R≥4, F≥4 → Regular buyers
+  - At Risk: R≤2, F≥4 → Were loyal, haven't bought recently
+  - Hibernating: R≤2, F≤2 → Inactive customers
+  - New: R≥4, F≤2 → Just started buying
+```
+
+---
+
+## 🔗 FILE CONNECTIONS SUMMARY
+```
+FRONTEND (React - Port 3000)
+├── App.jsx → Routes setup
+├── api.js → All API calls to backend
+├── ProductList.jsx → Shopping + Auth
+├── Cart.jsx → Shopping cart
+├── CustomerProfile.jsx → Profile page
+├── CLVInsights.jsx → Shows CLV data
+├── PurchaseHistory.jsx → Shows purchases
+├── Dashboard.jsx → Admin panel
+├── Analytics.jsx → Charts
+└── CustomerList.jsx → All customers table
+
+BACKEND (Node.js - Port 5000)
+├── server.js → Express app setup
+├── routes/*.js → URL routing
+├── controllers/*.js → Business logic
+├── models/*.js → Database queries
+└── config/database.js → PostgreSQL connection
+
+ML SERVICE (Python - Port 5001)
+├── app.py → Flask API endpoints
+├── models/rfm_calculator.py → RFM scores
+├── models/clv_predictor.py → Original CLV logic
+├── models/pretrained_clv_predictor.py → Pre-trained models
+├── models/model_trainer.py → Batch processing
+├── utils/data_processor.py → Data transformation
+├── utils/database.py → PostgreSQL queries
+└── pretrained_models/*.pkl → Saved ML models
+
+DATABASE (PostgreSQL - Port 5432)
+├── customers → User accounts
+├── products → Shop inventory
+├── purchases → Transaction history
+└── clv_predictions → ML predictions cache

@@ -1,10 +1,13 @@
-
 from flask import Flask, request, jsonify
 from flask_cors import CORS
 from dotenv import load_dotenv
 import os
+import sys
 
-from models.clv_predictor import CLVPredictor
+# Add parent directory to path for imports
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from models.pretrained_clv_predictor import PretrainedCLVPredictor
 from models.rfm_calculator import RFMCalculator
 from models.model_trainer import ModelTrainer
 from utils.database import fetch_customer_purchases
@@ -14,7 +17,7 @@ load_dotenv()
 app = Flask(__name__)
 CORS(app)
 
-predictor = CLVPredictor()
+predictor = PretrainedCLVPredictor(use_pretrained=True)
 rfm_calculator = RFMCalculator()
 trainer = ModelTrainer()
 
@@ -96,4 +99,3 @@ def batch_update():
 if __name__ == '__main__':
     port = int(os.getenv('FLASK_PORT', 5001))
     app.run(host='0.0.0.0', port=port, debug=True)
-

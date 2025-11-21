@@ -1,0 +1,4642 @@
+---------------------
+FILE: backend/src/config/database.js
+---------------------
+
+const { Pool } = require('pg');
+require('dotenv').config();
+
+const pool = new Pool({
+  host: process.env.DB_HOST || 'localhost',
+  port: process.env.DB_PORT || 5432,
+  database: process.env.DB_NAME || 'clv_shopping_db',
+  user: process.env.DB_USER,
+  password: process.env.DB_PASSWORD,
+  max: 20,
+  idleTimeoutMillis: 30000,
+  connectionTimeoutMillis: 2000,
+});
+
+pool.on('error', (err) => {
+  console.error('Unexpected error on idle client', err);
+  process.exit(-1);
+});
+
+module.exports = pool;
+
+
+
+
+---------------------
+FILE: backend/src/models/Customer.js
+---------------------
+const pool = require('../config/database');
+const bcrypt = require('bcrypt');
+// Or if you installed bcryptjs: const bcrypt = require('bcryptjs');
+
+class Customer {
+  static async create(name, email, password) {
+    // Hash password
+    const saltRounds = 10;
+    const password_hash = await bcrypt.hash(password, saltRounds);
+    
+    const query = 'INSERT INTO customers (name, email, password_hash) VALUES ($1, $2, $3) RETURNING id, name, email, created_at';
+    const result = await pool.query(query, [name, email, password_hash]);
+    return result.rows[0];
+  }
+
+  static async findById(id) {
+    const query = 'SELECT id, name, email, created_at FROM customers WHERE id = $1';
+    const result = await pool.query(query, [id]);
+    return result.rows[0];
+  }
+
+  static async findByEmail(email) {
+    const query = 'SELECT id, name, email, created_at FROM customers WHERE email = $1';
+    const result = await pool.query(query, [email]);
+    return result.rows[0];
+  }
+
+  static async findByEmailWithPassword(email) {
+    const query = 'SELECT id, name, email, password_hash, created_at FROM customers WHERE email = $1';
+    const result = await pool.query(query, [email]);
+    return result.rows[0];
+  }
+
+  static async verifyPassword(email, password) {
+    const customer = await this.findByEmailWithPassword(email);
+    if (!customer) {
+      return null;
+    }
+    
+    const isValid = await bcrypt.compare(password, customer.password_hash);
+    if (!isValid) {
+      return null;
+    }
+    
+    // Return customer without password_hash
+    return {
+      id: customer.id,
+      name: customer.name,
+      email: customer.email,
+      created_at: customer.created_at
+    };
+  }
+
+  static async findAll() {
+    const query = 'SELECT id, name, email, created_at FROM customers ORDER BY created_at DESC';
+    const result = await pool.query(query);
+    return result.rows;
+  }
+
+  static async getWithCLV() {
+    const query = `
+      SELECT 
+        c.id, c.name, c.email, c.created_at,
+        cp.rfm_score,
+        cp.predicted_clv,
+        cp.confidence,
+        cp.is_reliable,
+        cp.last_updated
+      FROM customers c
+      LEFT JOIN clv_predictions cp ON c.id = cp.customer_id
+      ORDER BY cp.predicted_clv DESC NULLS LAST
+    `;
+    const result = await pool.query(query);
+    return result.rows;
+  }
+}
+
+module.exports = Customer;
+
+
+
+---------------------
+FILE: backend/src/models/Product.js
+---------------------
+
+const pool = require('../config/database');
+
+class Product {
+  static async create(name, description, price, stock) {
+    const query = 'INSERT INTO products (name, description, price, stock) VALUES ($1, $2, $3, $4) RETURNING *';
+    const result = await pool.query(query, [name, description, price, stock]);
+    return result.rows[0];
+  }
+
+  static async findById(id) {
+    const query = 'SELECT * FROM products WHERE id = $1';
+    const result = await pool.query(query, [id]);
+    return result.rows[0];
+  }
+
+  static async findAll() {
+    const query = 'SELECT * FROM products WHERE stock > 0 ORDER BY name';
+    const result = await pool.query(query);
+    return result.rows;
+  }
+
+  static async updateStock(id, quantity) {
+    const query = 'UPDATE products SET stock = stock - $1 WHERE id = $2 RETURNING *';
+    const result = await pool.query(query, [quantity, id]);
+    return result.rows[0];
+  }
+}
+
+module.exports = Product;
+
+
+
+
+---------------------
+FILE: backend/src/models/Purchase.js
+---------------------
+
+const pool = require('../config/database');
+
+class Purchase {
+  static async create(customerId, productId, quantity, amount) {
+    const query = `
+      INSERT INTO purchases (customer_id, product_id, quantity, amount, purchase_date) 
+      VALUES ($1, $2, $3, $4, NOW()) 
+      RETURNING *
+    `;
+    const result = await pool.query(query, [customerId, productId, quantity, amount]);
+    return result.rows[0];
+  }
+
+  static async findByCustomerId(customerId) {
+    const query = `
+      SELECT 
+        p.*,
+        pr.name as product_name,
+        pr.price as product_price
+      FROM purchases p
+      JOIN products pr ON p.product_id = pr.id
+      WHERE p.customer_id = $1
+      ORDER BY p.purchase_date DESC
+    `;
+    const result = await pool.query(query, [customerId]);
+    return result.rows;
+  }
+
+  static async getCustomerPurchaseData(customerId) {
+    const query = `
+      SELECT 
+        customer_id,
+        purchase_date,
+        amount
+      FROM purchases
+      WHERE customer_id = $1
+      ORDER BY purchase_date ASC
+    `;
+    const result = await pool.query(query, [customerId]);
+    return result.rows;
+  }
+
+  static async getAllPurchaseData() {
+    const query = `
+      SELECT 
+        customer_id,
+        purchase_date,
+        amount
+      FROM purchases
+      ORDER BY customer_id, purchase_date ASC
+    `;
+    const result = await pool.query(query);
+    return result.rows;
+  }
+}
+
+module.exports = Purchase;
+
+
+
+
+---------------------
+FILE: backend/src/models/CLVPrediction.js
+---------------------
+
+const pool = require('../config/database');
+
+class CLVPrediction {
+  static async upsert(data) {
+    const query = `
+      INSERT INTO clv_predictions (
+        customer_id, recency, frequency, monetary, rfm_score,
+        r_score, f_score, m_score,
+        predicted_transactions, predicted_avg_value, predicted_clv,
+        confidence, is_reliable, last_updated
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())
+      ON CONFLICT (customer_id) 
+      DO UPDATE SET
+        recency = EXCLUDED.recency,
+        frequency = EXCLUDED.frequency,
+        monetary = EXCLUDED.monetary,
+        rfm_score = EXCLUDED.rfm_score,
+        r_score = EXCLUDED.r_score,
+        f_score = EXCLUDED.f_score,
+        m_score = EXCLUDED.m_score,
+        predicted_transactions = EXCLUDED.predicted_transactions,
+        predicted_avg_value = EXCLUDED.predicted_avg_value,
+        predicted_clv = EXCLUDED.predicted_clv,
+        confidence = EXCLUDED.confidence,
+        is_reliable = EXCLUDED.is_reliable,
+        last_updated = NOW()
+      RETURNING *
+    `;
+    const values = [
+      data.customer_id,
+      data.recency,
+      data.frequency,
+      data.monetary,
+      data.rfm_score,
+      data.r_score,
+      data.f_score,
+      data.m_score,
+      data.predicted_transactions,
+      data.predicted_avg_value,
+      data.predicted_clv,
+      data.confidence,
+      data.is_reliable
+    ];
+    const result = await pool.query(query, values);
+    return result.rows[0];
+  }
+
+  static async findByCustomerId(customerId) {
+    const query = 'SELECT * FROM clv_predictions WHERE customer_id = $1';
+    const result = await pool.query(query, [customerId]);
+    return result.rows[0];
+  }
+
+  static async findAll() {
+    const query = 'SELECT * FROM clv_predictions ORDER BY predicted_clv DESC';
+    const result = await pool.query(query);
+    return result.rows;
+  }
+}
+
+module.exports = CLVPrediction;
+
+
+
+
+---------------------
+FILE: backend/src/routes/customers.js
+---------------------
+
+const express = require('express');
+const router = express.Router();
+const customerController = require('../controllers/customerController');
+
+router.post('/', customerController.createCustomer);
+router.post('/login', customerController.loginCustomer);
+router.get('/', customerController.getAllCustomers);
+router.get('/:id', customerController.getCustomer);
+router.get('/email/:email', customerController.getCustomerByEmail);
+
+module.exports = router;
+
+
+
+
+
+---------------------
+FILE: backend/src/routes/products.js
+---------------------
+
+const express = require('express');
+const router = express.Router();
+const productController = require('../controllers/productController');
+
+router.post('/', productController.createProduct);
+router.get('/', productController.getAllProducts);
+router.get('/:id', productController.getProduct);
+
+module.exports = router;
+
+
+
+
+---------------------
+FILE: backend/src/routes/purchases.js
+---------------------
+
+const express = require('express');
+const router = express.Router();
+const purchaseController = require('../controllers/purchaseController');
+
+router.post('/', purchaseController.createPurchase);
+router.get('/customer/:customerId', purchaseController.getCustomerPurchases);
+
+module.exports = router;
+
+
+
+
+---------------------
+FILE: backend/src/routes/analytics.js
+---------------------
+
+const express = require('express');
+const router = express.Router();
+const analyticsController = require('../controllers/analyticsController');
+
+router.get('/clv/:customerId', analyticsController.getCLVPrediction);
+router.get('/rfm/:customerId', analyticsController.getRFMScores);
+router.get('/dashboard', analyticsController.getDashboard);
+router.post('/batch/update', analyticsController.triggerBatchUpdate);
+router.post('/reset-data', analyticsController.resetAllData);
+
+module.exports = router;
+
+
+
+
+---------------------
+FILE: backend/src/controllers/customerController.js
+---------------------
+const Customer = require('../models/Customer');
+
+exports.createCustomer = async (req, res, next) => {
+  try {
+    const { name, email, password } = req.body;
+    
+    if (!name || !email || !password) {
+      return res.status(400).json({ error: 'Name, email, and password are required' });
+    }
+
+    // Check password length
+    if (password.length < 6) {
+      return res.status(400).json({ error: 'Password must be at least 6 characters long' });
+    }
+
+    const existing = await Customer.findByEmail(email);
+    if (existing) {
+      return res.status(400).json({ error: 'Email already exists' });
+    }
+
+    const customer = await Customer.create(name, email, password);
+    res.status(201).json(customer);
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.loginCustomer = async (req, res, next) => {
+  try {
+    const { email, password } = req.body;
+    
+    if (!email || !password) {
+      return res.status(400).json({ error: 'Email and password are required' });
+    }
+
+    const customer = await Customer.verifyPassword(email, password);
+    
+    if (!customer) {
+      return res.status(401).json({ error: 'Invalid email or password' });
+    }
+
+    res.json(customer);
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.getCustomer = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const customer = await Customer.findById(id);
+    
+    if (!customer) {
+      return res.status(404).json({ error: 'Customer not found' });
+    }
+
+    res.json(customer);
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.getAllCustomers = async (req, res, next) => {
+  try {
+    const customers = await Customer.getWithCLV();
+    res.json(customers);
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.getCustomerByEmail = async (req, res, next) => {
+  try {
+    const { email } = req.params;
+    const customer = await Customer.findByEmail(email);
+    
+    if (!customer) {
+      return res.status(404).json({ error: 'Customer not found' });
+    }
+
+    res.json(customer);
+  } catch (error) {
+    next(error);
+  }
+};
+
+
+
+---------------------
+FILE: backend/src/controllers/productController.js
+---------------------
+
+const Product = require('../models/Product');
+
+exports.createProduct = async (req, res, next) => {
+  try {
+    const { name, description, price, stock } = req.body;
+    
+    if (!name || !price) {
+      return res.status(400).json({ error: 'Name and price are required' });
+    }
+
+    const product = await Product.create(name, description, price, stock || 0);
+    res.status(201).json(product);
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.getAllProducts = async (req, res, next) => {
+  try {
+    const products = await Product.findAll();
+    res.json(products);
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.getProduct = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const product = await Product.findById(id);
+    
+    if (!product) {
+      return res.status(404).json({ error: 'Product not found' });
+    }
+
+    res.json(product);
+  } catch (error) {
+    next(error);
+  }
+};
+
+
+
+
+---------------------
+FILE: backend/src/controllers/purchaseController.js
+---------------------
+
+const Purchase = require('../models/Purchase');
+const Product = require('../models/Product');
+const Customer = require('../models/Customer');
+
+exports.createPurchase = async (req, res, next) => {
+  try {
+    const { customer_id, product_id, quantity } = req.body;
+    
+    if (!customer_id || !product_id || !quantity) {
+      return res.status(400).json({ error: 'Customer ID, product ID, and quantity are required' });
+    }
+
+    // Verify customer exists
+    const customer = await Customer.findById(customer_id);
+    if (!customer) {
+      return res.status(404).json({ error: 'Customer not found' });
+    }
+
+    // Verify product exists and has stock
+    const product = await Product.findById(product_id);
+    if (!product) {
+      return res.status(404).json({ error: 'Product not found' });
+    }
+
+    if (product.stock < quantity) {
+      return res.status(400).json({ error: 'Insufficient stock' });
+    }
+
+    const amount = product.price * quantity;
+
+    // Create purchase
+    const purchase = await Purchase.create(customer_id, product_id, quantity, amount);
+
+    // Update product stock
+    await Product.updateStock(product_id, quantity);
+
+    res.status(201).json(purchase);
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.getCustomerPurchases = async (req, res, next) => {
+  try {
+    const { customerId } = req.params;
+    const purchases = await Purchase.findByCustomerId(customerId);
+    res.json(purchases);
+  } catch (error) {
+    next(error);
+  }
+};
+
+
+
+
+---------------------
+FILE: backend/src/controllers/analyticsController.js
+---------------------
+
+const axios = require('axios');
+const Purchase = require('../models/Purchase');
+const CLVPrediction = require('../models/CLVPrediction');
+const pool = require('../config/database');
+
+const ML_SERVICE_URL = process.env.ML_SERVICE_URL || 'http://localhost:5001';
+
+exports.getCLVPrediction = async (req, res, next) => {
+  try {
+    const { customerId } = req.params;
+
+    // Get purchase data
+    const purchases = await Purchase.getCustomerPurchaseData(customerId);
+
+    if (purchases.length === 0) {
+      return res.json({
+        message: 'No purchase history available',
+        is_reliable: false
+      });
+    }
+
+    // Call ML service
+    const response = await axios.post(`${ML_SERVICE_URL}/predict/clv`, {
+      customer_id: customerId,
+      purchases: purchases
+    });
+
+    // Store prediction in database
+    await CLVPrediction.upsert(response.data);
+
+    res.json(response.data);
+  } catch (error) {
+    if (error.response) {
+      return res.status(error.response.status).json(error.response.data);
+    }
+    next(error);
+  }
+};
+
+exports.getRFMScores = async (req, res, next) => {
+  try {
+    const { customerId } = req.params;
+
+    const purchases = await Purchase.getCustomerPurchaseData(customerId);
+
+    if (purchases.length === 0) {
+      return res.json({
+        message: 'No purchase history available'
+      });
+    }
+
+    const response = await axios.post(`${ML_SERVICE_URL}/calculate/rfm`, {
+      customer_id: customerId,
+      purchases: purchases
+    });
+
+    res.json(response.data);
+  } catch (error) {
+    if (error.response) {
+      return res.status(error.response.status).json(error.response.data);
+    }
+    next(error);
+  }
+};
+
+exports.getDashboard = async (req, res, next) => {
+  try {
+    const predictions = await CLVPrediction.findAll();
+    
+    // Calculate segments
+    const segments = {
+      champions: predictions.filter(p => p.rfm_score && p.rfm_score.includes('555')).length,
+      loyal: predictions.filter(p => p.r_score >= 4 && p.f_score >= 4).length,
+      potential: predictions.filter(p => p.r_score >= 4 && p.f_score <= 2).length,
+      at_risk: predictions.filter(p => p.r_score <= 2 && p.f_score >= 4).length,
+      hibernating: predictions.filter(p => p.r_score <= 2 && p.f_score <= 2).length
+    };
+
+    // Calculate totals
+    const total_clv = predictions.reduce((sum, p) => sum + (parseFloat(p.predicted_clv) || 0), 0);
+    const avg_clv = predictions.length > 0 ? total_clv / predictions.length : 0;
+
+    res.json({
+      total_customers: predictions.length,
+      total_predicted_clv: total_clv.toFixed(2),
+      average_clv: avg_clv.toFixed(2),
+      segments: segments,
+      top_customers: predictions.slice(0, 10)
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.triggerBatchUpdate = async (req, res, next) => {
+  try {
+    const response = await axios.post(`${ML_SERVICE_URL}/batch/update`);
+    res.json(response.data);
+  } catch (error) {
+    if (error.response) {
+      return res.status(error.response.status).json(error.response.data);
+    }
+    next(error);
+  }
+};
+
+
+//adding this in 2.1 
+
+exports.resetAllData = async (req, res, next) => {
+  try {
+    // Clear all user data
+    await pool.query('TRUNCATE TABLE clv_predictions CASCADE');
+    await pool.query('TRUNCATE TABLE purchases CASCADE');
+    await pool.query('TRUNCATE TABLE customers CASCADE');
+    
+    // Reset product stock
+    await pool.query(`
+      UPDATE products SET stock = CASE 
+        WHEN name = 'Laptop' THEN 50
+        WHEN name = 'Smartphone' THEN 100
+        WHEN name = 'Headphones' THEN 200
+        WHEN name = 'Tablet' THEN 75
+        WHEN name = 'Smart Watch' THEN 150
+        WHEN name = 'Camera' THEN 40
+        WHEN name = 'Gaming Console' THEN 60
+        WHEN name = 'Monitor' THEN 80
+        WHEN name = 'Keyboard' THEN 120
+        WHEN name = 'Mouse' THEN 150
+        ELSE stock
+      END
+    `);
+    
+    // Get counts
+    const customerCount = await pool.query('SELECT COUNT(*) FROM customers');
+    const purchaseCount = await pool.query('SELECT COUNT(*) FROM purchases');
+    const predictionCount = await pool.query('SELECT COUNT(*) FROM clv_predictions');
+    const products = await pool.query('SELECT name, stock FROM products ORDER BY id');
+    
+    res.json({
+      status: 'success',
+      message: 'All data reset successfully',
+      data: {
+        customers: customerCount.rows[0].count,
+        purchases: purchaseCount.rows[0].count,
+        predictions: predictionCount.rows[0].count,
+        products: products.rows
+      }
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+
+
+---------------------
+FILE: backend/src/middleware/errorHandler.js
+---------------------
+
+module.exports = (err, req, res, next) => {
+  console.error('Error:', err);
+
+  if (err.code === '23505') { // Unique violation
+    return res.status(400).json({ error: 'Duplicate entry' });
+  }
+
+  if (err.code === '23503') { // Foreign key violation
+    return res.status(400).json({ error: 'Referenced record not found' });
+  }
+
+  res.status(500).json({ 
+    error: 'Internal server error',
+    message: process.env.NODE_ENV === 'development' ? err.message : undefined
+  });
+};
+
+
+
+
+---------------------
+FILE: backend/src/server.js
+---------------------
+
+const express = require('express');
+const cors = require('cors');
+const bodyParser = require('body-parser');
+require('dotenv').config();
+
+const customerRoutes = require('./routes/customers');
+const productRoutes = require('./routes/products');
+const purchaseRoutes = require('./routes/purchases');
+const analyticsRoutes = require('./routes/analytics');
+const errorHandler = require('./middleware/errorHandler');
+
+const app = express();
+const PORT = process.env.PORT || 5000;
+
+// Middleware
+app.use(cors());
+app.use(bodyParser.json());
+app.use(bodyParser.urlencoded({ extended: true }));
+
+// Routes
+app.use('/api/customers', customerRoutes);
+app.use('/api/products', productRoutes);
+app.use('/api/purchases', purchaseRoutes);
+app.use('/api/analytics', analyticsRoutes);
+
+// Health check
+app.get('/health', (req, res) => {
+  res.json({ status: 'OK', timestamp: new Date() });
+});
+
+// Error handler (must be last)
+app.use(errorHandler);
+
+app.listen(PORT, () => {
+  console.log(`Backend server running on port ${PORT}`);
+});
+
+module.exports = app;
+
+
+
+
+---------------------
+FILE: backend/package.json
+---------------------
+{
+  "name": "clv-backend",
+  "version": "1.0.0",
+  "description": "Backend for CLV prediction shopping app",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "nodemon src/server.js",
+    "test": "jest"
+  },
+  "dependencies": {
+    "axios": "^1.6.2",
+    "bcrypt": "^6.0.0",
+    "body-parser": "^1.20.2",
+    "cors": "^2.8.5",
+    "dotenv": "^16.3.1",
+    "express": "^4.18.2",
+    "pg": "^8.11.3"
+  },
+  "devDependencies": {
+    "jest": "^29.7.0",
+    "nodemon": "^3.0.2"
+  }
+}
+
+
+
+---------------------
+FILE: backend/.env
+---------------------
+PORT=5000
+DB_HOST=localhost
+DB_PORT=5432
+DB_NAME=clv_shopping_db
+DB_USER=clvuser
+DB_PASSWORD=clvpassword
+ML_SERVICE_URL=http://localhost:5001
+NODE_ENV=development
+
+
+
+---------------------
+FILE: mlservice/src/models/rfm_calculator.py
+---------------------
+import pandas as pd
+from datetime import datetime
+from utils.data_processor import prepare_purchase_data, create_rfm_dataframe, calculate_rfm_scores
+
+class RFMCalculator:
+    """Calculate RFM scores for customers"""
+    
+    def __init__(self, analysis_date=None):
+        self.analysis_date = analysis_date or datetime.now()
+    
+    def calculate_rfm(self, purchases):
+        """
+        Calculate RFM scores from purchase data
+        
+        Args:
+            purchases: List of purchase dictionaries or DataFrame
+            
+        Returns:
+            dict: RFM metrics and scores
+        """
+        if isinstance(purchases, list):
+            if len(purchases) == 0:
+                return self._empty_result()
+            purchases_df = prepare_purchase_data(purchases)
+        else:
+            purchases_df = purchases
+        
+        if purchases_df.empty:
+            return self._empty_result()
+        
+        # Create RFM dataframe
+        rfm_df = create_rfm_dataframe(purchases_df, self.analysis_date)
+        
+        if rfm_df.empty:
+            return self._empty_result()
+        
+        # Calculate scores
+        rfm_scored = calculate_rfm_scores(rfm_df)
+        
+        # Get first customer (when calculating for single customer)
+        if len(rfm_scored) == 1:
+            customer_rfm = rfm_scored.iloc[0]
+            
+            return {
+                'customer_id': int(customer_rfm['customer_id']),
+                'recency': float(customer_rfm['recency']),
+                'frequency': int(customer_rfm['frequency']),
+                'monetary': float(customer_rfm['monetary']),
+                'r_score': int(customer_rfm['r_score']),
+                'f_score': int(customer_rfm['f_score']),
+                'm_score': int(customer_rfm['m_score']),
+                'rfm_score': str(customer_rfm['rfm_score']),
+                'segment': str(customer_rfm['segment'])
+            }
+        
+        # Return all customers
+        return rfm_scored.to_dict('records')
+    
+    def calculate_for_customer(self, customer_id, purchases):
+        """Calculate RFM for a single customer"""
+        result = self.calculate_rfm(purchases)
+        
+        if isinstance(result, list):
+            for r in result:
+                if r['customer_id'] == customer_id:
+                    return r
+            return self._empty_result()
+        
+        return result
+    
+    def _empty_result(self):
+        """Return empty result structure"""
+        return {
+            'recency': None,
+            'frequency': 0,
+            'monetary': 0,
+            'r_score': None,
+            'f_score': None,
+            'm_score': None,
+            'rfm_score': None,
+            'segment': 'Insufficient Data'
+        }
+
+
+
+
+---------------------
+FILE: mlservice/src/models/clv_predictor.py
+---------------------
+import pandas as pd
+import numpy as np
+from lifetimes import BetaGeoFitter, GammaGammaFitter
+from lifetimes.utils import summary_data_from_transaction_data
+from datetime import datetime
+import os
+
+from utils.data_processor import prepare_purchase_data, create_lifetimes_dataframe
+from models.rfm_calculator import RFMCalculator
+
+MIN_PURCHASES = int(os.getenv('MIN_PURCHASES_FOR_PREDICTION', 3))
+
+"""get the value and in case of failuer value is 3"""
+
+class CLVPredictor:
+    """Predict Customer Lifetime Value using BG/NBD and Gamma-Gamma models"""
+    
+    def __init__(self, prediction_period_months=None):
+        # Read from environment variable or use default
+        if prediction_period_months is None:
+            prediction_period_months = int(os.getenv('PREDICTION_PERIOD_MONTHS', 12))
+        
+        self.prediction_period_months = prediction_period_months
+        self.bgf_model = None
+        self.ggf_model = None
+        self.rfm_calculator = RFMCalculator()
+    
+    def predict_clv(self, customer_id, purchases):
+        """
+        Predict CLV for a single customer
+        
+        Args:
+            customer_id: Customer identifier
+            purchases: List of purchase dictionaries
+            
+        Returns:
+            dict: CLV prediction with RFM scores and confidence
+        """
+        if not purchases or len(purchases) < MIN_PURCHASES:
+            return self._insufficient_data_result(customer_id, len(purchases) if purchases else 0)
+        
+        # Prepare data
+        purchases_df = prepare_purchase_data(purchases)
+        
+        if purchases_df.empty or len(purchases_df) < MIN_PURCHASES:
+            return self._insufficient_data_result(customer_id, len(purchases_df))
+        
+        # Calculate RFM
+        rfm_result = self.rfm_calculator.calculate_for_customer(customer_id, purchases_df)
+        
+        try:
+            # Prepare data for lifetimes models
+            lifetimes_df = create_lifetimes_dataframe(purchases_df)
+            
+            if lifetimes_df.empty:
+                return self._insufficient_data_result(customer_id, len(purchases_df))
+            
+            customer_data = lifetimes_df[lifetimes_df['customer_id'] == customer_id].iloc[0]
+            
+            # Fit BG/NBD model (predicts transaction frequency)
+            bgf = BetaGeoFitter(penalizer_coef=0.01)
+            
+            # Need multiple customers for fitting, use all available data
+            if len(lifetimes_df) < 10:
+                # Not enough data for reliable model fitting
+                # Use simplified prediction
+                predicted_purchases = self._simple_frequency_prediction(customer_data)
+                predicted_avg_value = customer_data['monetary_value']
+            else:
+                bgf.fit(
+                    lifetimes_df['frequency'],
+                    lifetimes_df['recency'],
+                    lifetimes_df['T']
+                )
+                
+                # Predict expected purchases in next period
+                t = self.prediction_period_months * 30  # Convert to days
+                predicted_purchases = bgf.conditional_expected_number_of_purchases_up_to_time(
+                    t,
+                    customer_data['frequency'],
+                    customer_data['recency'],
+                    customer_data['T']
+                )
+                
+                # Fit Gamma-Gamma model (predicts monetary value)
+                # Only for customers with repeat purchases
+                if customer_data['frequency'] > 0:
+                    ggf = GammaGammaFitter(penalizer_coef=0.01)
+                    repeat_customers = lifetimes_df[lifetimes_df['frequency'] > 0]
+                    
+                    if len(repeat_customers) >= 5:
+                        ggf.fit(
+                            repeat_customers['frequency'],
+                            repeat_customers['monetary_value']
+                        )
+                        
+                        predicted_avg_value = ggf.conditional_expected_average_profit(
+                            customer_data['frequency'],
+                            customer_data['monetary_value']
+                        )
+                    else:
+                        predicted_avg_value = customer_data['monetary_value']
+                else:
+                    predicted_avg_value = customer_data['monetary_value']
+            
+            # Calculate CLV
+            predicted_clv = predicted_purchases * predicted_avg_value
+            
+            # Determine confidence level
+            confidence, is_reliable = self._assess_confidence(len(purchases_df), customer_data)
+            
+            return {
+                'customer_id': customer_id,
+                'recency': rfm_result['recency'],
+                'frequency': rfm_result['frequency'],
+                'monetary': rfm_result['monetary'],
+                'r_score': rfm_result['r_score'],
+                'f_score': rfm_result['f_score'],
+                'm_score': rfm_result['m_score'],
+                'rfm_score': rfm_result['rfm_score'],
+                'segment': rfm_result['segment'],
+                'predicted_transactions': float(predicted_purchases),
+                'predicted_avg_value': float(predicted_avg_value),
+                'predicted_clv': float(predicted_clv),
+                'prediction_period_months': self.prediction_period_months,
+                'confidence': confidence,
+                'is_reliable': is_reliable,
+                'purchase_count': len(purchases_df),
+                'message': self._get_message(is_reliable, len(purchases_df))
+            }
+            
+        except Exception as e:
+            print(f"Error predicting CLV for customer {customer_id}: {str(e)}")
+            return self._error_result(customer_id, rfm_result, str(e))
+    
+    def _simple_frequency_prediction(self, customer_data):
+        """Simple prediction when not enough data for model"""
+        if customer_data['T'] > 0:
+            # Calculate purchase rate per day
+            purchase_rate = customer_data['frequency'] / customer_data['T']
+            # Predict for the period
+            days = self.prediction_period_months * 30
+            return purchase_rate * days
+        return customer_data['frequency']
+    
+    def _assess_confidence(self, purchase_count, customer_data):
+        """Assess prediction confidence based on data quality"""
+        if purchase_count < MIN_PURCHASES:
+            return 'Very Low', False
+        elif purchase_count < 5:
+            return 'Low', False
+        elif purchase_count < 10:
+            return 'Medium', True
+        elif purchase_count < 20:
+            return 'High', True
+        else:
+            return 'Very High', True
+    
+    def _get_message(self, is_reliable, purchase_count):
+        """Get user-friendly message about prediction reliability"""
+        if not is_reliable:
+            return f"Insufficient data. Values are not reliable yet. ({purchase_count} purchases, need at least {MIN_PURCHASES})"
+        elif purchase_count < 10:
+            return f"Prediction based on limited data ({purchase_count} purchases). Accuracy will improve with more purchases."
+        else:
+            return f"Reliable prediction based on {purchase_count} purchases."
+    
+    def _insufficient_data_result(self, customer_id, purchase_count):
+        """Return result for insufficient data"""
+        return {
+            'customer_id': customer_id,
+            'recency': None,
+            'frequency': purchase_count,
+            'monetary': None,
+            'r_score': None,
+            'f_score': None,
+            'm_score': None,
+            'rfm_score': None,
+            'segment': 'Insufficient Data',
+            'predicted_transactions': None,
+            'predicted_avg_value': None,
+            'predicted_clv': None,
+            'prediction_period_months': self.prediction_period_months,
+            'confidence': 'Very Low',
+            'is_reliable': False,
+            'purchase_count': purchase_count,
+            'message': f'Insufficient data. Need at least {MIN_PURCHASES} purchases for prediction. Currently: {purchase_count}'
+        }
+    
+    def _error_result(self, customer_id, rfm_result, error_msg):
+        """Return result when error occurs"""
+        return {
+            'customer_id': customer_id,
+            'recency': rfm_result.get('recency'),
+            'frequency': rfm_result.get('frequency', 0),
+            'monetary': rfm_result.get('monetary'),
+            'r_score': rfm_result.get('r_score'),
+            'f_score': rfm_result.get('f_score'),
+            'm_score': rfm_result.get('m_score'),
+            'rfm_score': rfm_result.get('rfm_score'),
+            'segment': rfm_result.get('segment', 'Error'),
+            'predicted_transactions': None,
+            'predicted_avg_value': None,
+            'predicted_clv': None,
+            'confidence': 'Error',
+            'is_reliable': False,
+            'error': error_msg,
+            'message': f'Error calculating prediction: {error_msg}'
+        }
+
+
+
+
+---------------------
+FILE: mlservice/src/models/model_trainer.py
+---------------------
+import pandas as pd
+from models.clv_predictor import CLVPredictor
+from utils.database import fetch_all_purchases, get_all_customer_ids, save_clv_prediction
+
+from .pretrained_clv_predictor import PretrainedCLVPredictor
+
+class ModelTrainer:
+    """Batch process CLV predictions for all customers"""
+    
+    def __init__(self):
+        self.predictor = PretrainedCLVPredictor(use_pretrained=True)
+    
+    def batch_update_predictions(self):
+        """Update CLV predictions for all customers"""
+        print("Starting batch CLV prediction update...")
+        
+        try:
+            # Get all customer IDs
+            customer_ids = get_all_customer_ids()
+            print(f"Found {len(customer_ids)} customers with purchase history")
+            
+            # Fetch all purchases
+            all_purchases = fetch_all_purchases()
+            purchases_df = pd.DataFrame(all_purchases)
+            
+            updated_count = 0
+            skipped_count = 0
+            
+            for customer_id in customer_ids:
+                # Get customer purchases
+                customer_purchases = purchases_df[purchases_df['customer_id'] == customer_id]
+                purchase_list = customer_purchases.to_dict('records')
+                
+                # Predict CLV
+                prediction = self.predictor.predict_clv(customer_id, purchase_list)
+                
+                if prediction['is_reliable'] or prediction['purchase_count'] > 0:
+                    # Save to database
+                    save_clv_prediction(prediction)
+                    updated_count += 1
+                else:
+                    skipped_count += 1
+            
+            result = {
+                'status': 'success',
+                'total_customers': len(customer_ids),
+                'updated': updated_count,
+                'skipped': skipped_count,
+                'message': f'Successfully updated {updated_count} predictions, skipped {skipped_count}'
+            }
+            
+            print(f"Batch update complete: {result['message']}")
+            return result
+            
+        except Exception as e:
+            error_msg = f"Error during batch update: {str(e)}"
+            print(error_msg)
+            return {
+                'status': 'error',
+                'message': error_msg
+            }
+
+
+
+
+---------------------
+FILE: mlservice/src/models/pretrained_clv_predictor.py
+---------------------
+import pandas as pd
+import numpy as np
+from lifetimes import BetaGeoFitter, GammaGammaFitter
+from datetime import datetime
+import pickle
+import os
+import sys
+
+# Add parent directory to path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from utils.data_processor import prepare_purchase_data, create_lifetimes_dataframe
+from models.rfm_calculator import RFMCalculator
+
+class PretrainedCLVPredictor:
+    """
+    CLV Predictor using pre-trained models on Online Retail dataset
+    This provides more stable predictions for new businesses
+    """
+    
+    def __init__(self, prediction_period_months=None, use_pretrained=True):
+        if prediction_period_months is None:
+            prediction_period_months = int(os.getenv('PREDICTION_PERIOD_MONTHS', 3))
+        
+        self.prediction_period_months = prediction_period_months
+        self.use_pretrained = use_pretrained and os.getenv('USE_PRETRAINED_MODEL', 'true').lower() == 'true'
+        self.rfm_calculator = RFMCalculator()
+        
+        # Initialize or load models
+        self.bgf_model = None
+        self.ggf_model = None
+        self.model_stats = None
+        
+        if self.use_pretrained:
+            self._load_pretrained_models()
+    
+    def _load_pretrained_models(self):
+        """Load pre-trained models from disk"""
+        # Get the directory where this script is located
+        current_dir = os.path.dirname(os.path.abspath(__file__))
+        # Go up to mlservice directory
+        mlservice_dir = os.path.dirname(os.path.dirname(current_dir))
+        model_dir = os.path.join(mlservice_dir, 'pretrained_models')
+        
+        bgf_path = os.path.join(model_dir, 'bgf_model.pkl')
+        ggf_path = os.path.join(model_dir, 'ggf_model.pkl')
+        stats_path = os.path.join(model_dir, 'model_stats.pkl')
+        
+        try:
+            if os.path.exists(bgf_path) and os.path.exists(ggf_path):
+                with open(bgf_path, 'rb') as f:
+                    self.bgf_model = pickle.load(f)
+                with open(ggf_path, 'rb') as f:
+                    self.ggf_model = pickle.load(f)
+                if os.path.exists(stats_path):
+                    with open(stats_path, 'rb') as f:
+                        self.model_stats = pickle.load(f)
+                print("✓ Loaded pre-trained models successfully")
+                print(f"  Model directory: {model_dir}")
+            else:
+                print(f"⚠ Pre-trained models not found at {model_dir}")
+                print("  Will train on-demand")
+                self.use_pretrained = False
+        except Exception as e:
+            print(f"⚠ Error loading pre-trained models: {e}")
+            self.use_pretrained = False
+    
+    def predict_clv(self, customer_id, purchases):
+        """
+        Predict CLV for a single customer using pre-trained or adaptive models
+        """
+        min_purchases = int(os.getenv('MIN_PURCHASES_FOR_PREDICTION', 1))
+        
+        if not purchases or len(purchases) < min_purchases:
+            return self._insufficient_data_result(customer_id, len(purchases) if purchases else 0)
+        
+        # Prepare data
+        purchases_df = prepare_purchase_data(purchases)
+        
+        if purchases_df.empty or len(purchases_df) < min_purchases:
+            return self._insufficient_data_result(customer_id, len(purchases_df))
+        
+        # Calculate RFM
+        rfm_result = self.rfm_calculator.calculate_for_customer(customer_id, purchases_df)
+        
+        try:
+            # Prepare data for prediction
+            lifetimes_df = create_lifetimes_dataframe(purchases_df)
+            
+            if lifetimes_df.empty:
+                return self._insufficient_data_result(customer_id, len(purchases_df))
+            
+            customer_data = lifetimes_df[lifetimes_df['customer_id'] == customer_id].iloc[0]
+            
+            # Use pre-trained models if available, otherwise simple prediction
+            if self.use_pretrained and self.bgf_model and self.ggf_model:
+                predicted_purchases = self._predict_with_pretrained_bgf(customer_data)
+                predicted_avg_value = self._predict_with_pretrained_ggf(customer_data)
+            else:
+                # Fallback to simple prediction
+                predicted_purchases = self._simple_frequency_prediction(customer_data)
+                predicted_avg_value = customer_data['monetary_value']
+            
+            # Apply calibration if available
+            if self.model_stats:
+                predicted_purchases *= self.model_stats.get('purchase_calibration', 1.0)
+                predicted_avg_value *= self.model_stats.get('value_calibration', 1.0)
+            
+            # Calculate CLV
+            predicted_clv = predicted_purchases * predicted_avg_value
+            
+            # Determine confidence
+            confidence, is_reliable = self._assess_confidence(len(purchases_df), customer_data)
+            
+            return {
+                'customer_id': customer_id,
+                'recency': rfm_result['recency'],
+                'frequency': rfm_result['frequency'],
+                'monetary': rfm_result['monetary'],
+                'r_score': rfm_result['r_score'],
+                'f_score': rfm_result['f_score'],
+                'm_score': rfm_result['m_score'],
+                'rfm_score': rfm_result['rfm_score'],
+                'segment': rfm_result['segment'],
+                'predicted_transactions': float(predicted_purchases),
+                'predicted_avg_value': float(predicted_avg_value),
+                'predicted_clv': float(predicted_clv),
+                'prediction_period_months': self.prediction_period_months,
+                'confidence': confidence,
+                'is_reliable': is_reliable,
+                'purchase_count': len(purchases_df),
+                'model_type': 'pretrained' if self.use_pretrained else 'adaptive',
+                'message': self._get_message(is_reliable, len(purchases_df))
+            }
+            
+        except Exception as e:
+            print(f"Error predicting CLV for customer {customer_id}: {str(e)}")
+            return self._error_result(customer_id, rfm_result, str(e))
+    
+    def _predict_with_pretrained_bgf(self, customer_data):
+        """Use pre-trained BG/NBD model for prediction"""
+        t = self.prediction_period_months * 30  # Convert to days
+        
+        predicted = self.bgf_model.conditional_expected_number_of_purchases_up_to_time(
+            t,
+            customer_data['frequency'],
+            customer_data['recency'],
+            customer_data['T']
+        )
+        
+        return max(0, predicted)  # Ensure non-negative
+    
+    def _predict_with_pretrained_ggf(self, customer_data):
+        """Use pre-trained Gamma-Gamma model for prediction"""
+        if customer_data['frequency'] > 0:
+            predicted = self.ggf_model.conditional_expected_average_profit(
+                customer_data['frequency'],
+                customer_data['monetary_value']
+            )
+            return max(0, predicted)
+        else:
+            return customer_data['monetary_value']
+    
+    def _simple_frequency_prediction(self, customer_data):
+        """Simple prediction fallback"""
+        if customer_data['T'] > 0:
+            purchase_rate = customer_data['frequency'] / customer_data['T']
+            days = self.prediction_period_months * 30
+            return purchase_rate * days
+        return customer_data['frequency']
+    
+    def _assess_confidence(self, purchase_count, customer_data):
+        """Assess prediction confidence"""
+        min_purchases = int(os.getenv('MIN_PURCHASES_FOR_PREDICTION', 1))
+        
+        if purchase_count < min_purchases:
+            return 'Very Low', False
+        elif purchase_count < 3:
+            return 'Low', False
+        elif purchase_count < 5:
+            return 'Medium', True
+        elif purchase_count < 10:
+            return 'High', True
+        else:
+            return 'Very High', True
+    
+    def _get_message(self, is_reliable, purchase_count):
+        """Generate user-friendly message"""
+        min_purchases = int(os.getenv('MIN_PURCHASES_FOR_PREDICTION', 1))
+        
+        model_info = "using pre-trained industry model" if self.use_pretrained else "using adaptive model"
+        
+        if not is_reliable:
+            return f"Early prediction {model_info} ({purchase_count} purchases). Accuracy improves with more data."
+        elif purchase_count < 5:
+            return f"Prediction {model_info} based on {purchase_count} purchases."
+        else:
+            return f"Reliable prediction {model_info} based on {purchase_count} purchases."
+    
+    def _insufficient_data_result(self, customer_id, purchase_count):
+        """Return result for insufficient data"""
+        min_purchases = int(os.getenv('MIN_PURCHASES_FOR_PREDICTION', 1))
+        
+        return {
+            'customer_id': customer_id,
+            'recency': None,
+            'frequency': purchase_count,
+            'monetary': None,
+            'r_score': None,
+            'f_score': None,
+            'm_score': None,
+            'rfm_score': None,
+            'segment': 'Insufficient Data',
+            'predicted_transactions': None,
+            'predicted_avg_value': None,
+            'predicted_clv': None,
+            'prediction_period_months': self.prediction_period_months,
+            'confidence': 'Very Low',
+            'is_reliable': False,
+            'purchase_count': purchase_count,
+            'message': f'Need at least {min_purchases} purchase(s) for prediction. Current: {purchase_count}'
+        }
+    
+    def _error_result(self, customer_id, rfm_result, error_msg):
+        """Return result when error occurs"""
+        return {
+            'customer_id': customer_id,
+            'recency': rfm_result.get('recency'),
+            'frequency': rfm_result.get('frequency', 0),
+            'monetary': rfm_result.get('monetary'),
+            'r_score': rfm_result.get('r_score'),
+            'f_score': rfm_result.get('f_score'),
+            'm_score': rfm_result.get('m_score'),
+            'rfm_score': rfm_result.get('rfm_score'),
+            'segment': rfm_result.get('segment', 'Error'),
+            'predicted_transactions': None,
+            'predicted_avg_value': None,
+            'predicted_clv': None,
+            'confidence': 'Error',
+            'is_reliable': False,
+            'error': error_msg,
+            'message': f'Error: {error_msg}'
+        }
+
+
+
+---------------------
+FILE: mlservice/src/utils/data_processor.py
+---------------------
+import pandas as pd
+from datetime import datetime
+
+def prepare_purchase_data(purchases):
+    """
+    Convert purchase data to pandas DataFrame
+    
+    Args:
+        purchases: List of purchase dictionaries
+        
+    Returns:
+        DataFrame with columns: customer_id, purchase_date, amount
+    """
+    if not purchases:
+        return pd.DataFrame()
+    
+    df = pd.DataFrame(purchases)
+    df['purchase_date'] = pd.to_datetime(df['purchase_date'])
+    df['amount'] = pd.to_numeric(df['amount'])
+    
+    return df
+
+def create_rfm_dataframe(purchases_df, analysis_date=None):
+    """
+    Create RFM dataframe from purchase data
+    
+    Args:
+        purchases_df: DataFrame with purchase history
+        analysis_date: Reference date for recency calculation (default: today)
+        
+    Returns:
+        DataFrame with RFM metrics per customer
+    """
+    if purchases_df.empty:
+        return pd.DataFrame()
+    
+    if analysis_date is None:
+        analysis_date = datetime.now()
+    
+    # Calculate RFM metrics
+    rfm = purchases_df.groupby('customer_id').agg({
+        'purchase_date': lambda x: (analysis_date - x.max()).days,  # Recency
+        'customer_id': 'count',  # Frequency
+        'amount': 'mean'  # Monetary (average order value)
+    })
+    
+    rfm.columns = ['recency', 'frequency', 'monetary']
+    rfm = rfm.reset_index()
+    
+    return rfm
+
+def create_lifetimes_dataframe(purchases_df, analysis_date=None):
+    """
+    Create summary dataframe for lifetimes library
+    
+    Args:
+        purchases_df: DataFrame with purchase history
+        analysis_date: Reference date (default: today)
+        
+    Returns:
+        DataFrame with columns: frequency, recency, T, monetary_value
+        - frequency: number of repeat purchases (total purchases - 1)
+        - recency: time between first and last purchase (in days)
+        - T: time between first purchase and analysis date (in days)
+        - monetary_value: average order value (excluding first purchase)
+    """
+    if purchases_df.empty:
+        return pd.DataFrame()
+    
+    if analysis_date is None:
+        analysis_date = datetime.now()
+    
+    # Group by customer
+    summary = purchases_df.groupby('customer_id').agg({
+        'purchase_date': ['min', 'max', 'count'],
+        'amount': ['sum', 'mean']
+    })
+    
+    summary.columns = ['first_purchase', 'last_purchase', 'purchase_count', 'total_amount', 'avg_amount']
+    summary = summary.reset_index()
+    
+    # Calculate lifetimes metrics
+    summary['frequency'] = summary['purchase_count'] - 1  # Repeat purchases
+    summary['recency'] = (summary['last_purchase'] - summary['first_purchase']).dt.days
+    summary['T'] = (analysis_date - summary['first_purchase']).dt.days
+    summary['monetary_value'] = summary['avg_amount']
+    
+    # Filter customers with at least one purchase
+    summary = summary[summary['T'] > 0]
+    
+    return summary[['customer_id', 'frequency', 'recency', 'T', 'monetary_value']]
+
+def calculate_rfm_scores(rfm_df):
+    """
+    Calculate RFM scores (1-5 scale) and segments
+    
+    Args:
+        rfm_df: DataFrame with recency, frequency, monetary columns
+        
+    Returns:
+        DataFrame with added score columns
+    """
+    if rfm_df.empty:
+        return rfm_df
+    
+    df = rfm_df.copy()
+    
+    # For small datasets (less than 5 customers), use simpler scoring
+    if len(df) < 5:
+        # Simple percentile-based scoring for small datasets
+        df['r_score'] = score_column(df['recency'], ascending=False)  # Lower recency is better
+        df['f_score'] = score_column(df['frequency'], ascending=True)  # Higher frequency is better
+        df['m_score'] = score_column(df['monetary'], ascending=True)  # Higher monetary is better
+    else:
+        # Use quintiles for larger datasets with duplicate handling
+        try:
+            df['r_score'] = pd.qcut(df['recency'], q=5, labels=[5, 4, 3, 2, 1], duplicates='drop')
+            df['r_score'] = df['r_score'].astype(int)
+        except ValueError:
+            # Fallback if qcut fails
+            df['r_score'] = score_column(df['recency'], ascending=False)
+        
+        try:
+            df['f_score'] = pd.qcut(df['frequency'].rank(method='first'), q=5, labels=[1, 2, 3, 4, 5], duplicates='drop')
+            df['f_score'] = df['f_score'].astype(int)
+        except ValueError:
+            df['f_score'] = score_column(df['frequency'], ascending=True)
+        
+        try:
+            df['m_score'] = pd.qcut(df['monetary'].rank(method='first'), q=5, labels=[1, 2, 3, 4, 5], duplicates='drop')
+            df['m_score'] = df['m_score'].astype(int)
+        except ValueError:
+            df['m_score'] = score_column(df['monetary'], ascending=True)
+    
+    # Create RFM score string
+    df['rfm_score'] = df['r_score'].astype(str) + df['f_score'].astype(str) + df['m_score'].astype(str)
+    
+    # Assign segments
+    df['segment'] = df.apply(assign_segment, axis=1)
+    
+    return df
+
+def score_column(series, ascending=True):
+    """
+    Score a column on a 1-5 scale using percentile-based method
+    
+    Args:
+        series: pandas Series to score
+        ascending: If True, higher values get higher scores. If False, lower values get higher scores.
+        
+    Returns:
+        pandas Series with scores from 1-5
+    """
+    if len(series.unique()) == 1:
+        # All values are the same
+        return pd.Series([3] * len(series), index=series.index)
+    
+    # Calculate percentile ranks
+    if ascending:
+        percentiles = series.rank(pct=True)
+    else:
+        percentiles = (1 - series.rank(pct=True))
+    
+    # Convert percentiles to 1-5 scores
+    scores = pd.cut(
+        percentiles,
+        bins=[0, 0.2, 0.4, 0.6, 0.8, 1.0],
+        labels=[1, 2, 3, 4, 5],
+        include_lowest=True
+    )
+    
+    return scores.astype(int)
+
+def assign_segment(row):
+    """Assign customer segment based on RFM scores"""
+    r, f, m = row['r_score'], row['f_score'], row['m_score']
+    
+    if r >= 4 and f >= 4 and m >= 4:
+        return 'Champions'
+    elif r >= 3 and f >= 3 and m >= 3:
+        return 'Loyal Customers'
+    elif r >= 4 and f <= 2:
+        return 'Potential Loyalists'
+    elif r >= 3 and f <= 2 and m >= 3:
+        return 'New Customers'
+    elif r <= 2 and f >= 4:
+        return 'At Risk'
+    elif r <= 2 and f <= 2 and m <= 2:
+        return 'Hibernating'
+    elif r <= 2 and m >= 4:
+        return 'Cant Lose Them'
+    else:
+        return 'Need Attention'
+
+
+
+---------------------
+FILE: mlservice/src/utils/database.py
+---------------------
+import psycopg2
+from psycopg2.extras import RealDictCursor
+import os
+from dotenv import load_dotenv
+
+load_dotenv()
+
+def get_db_connection():
+    """Create and return a database connection"""
+    return psycopg2.connect(
+        host=os.getenv('DB_HOST', 'localhost'),
+        port=os.getenv('DB_PORT', 5432),
+        database=os.getenv('DB_NAME', 'clv_shopping_db'),
+        user=os.getenv('DB_USER'),
+        password=os.getenv('DB_PASSWORD')
+    )
+
+def fetch_customer_purchases(customer_id, conn=None):
+    """Fetch all purchases for a specific customer"""
+    should_close = False
+    if conn is None:
+        conn = get_db_connection()
+        should_close = True
+    
+    try:
+        cursor = conn.cursor(cursor_factory=RealDictCursor)
+        cursor.execute("""
+            SELECT customer_id, purchase_date, amount
+            FROM purchases
+            WHERE customer_id = %s
+            ORDER BY purchase_date ASC
+        """, (customer_id,))
+        
+        purchases = cursor.fetchall()
+        cursor.close()
+        return purchases
+    finally:
+        if should_close:
+            conn.close()
+
+def fetch_all_purchases(conn=None):
+    """Fetch all purchases from database"""
+    should_close = False
+    if conn is None:
+        conn = get_db_connection()
+        should_close = True
+    
+    try:
+        cursor = conn.cursor(cursor_factory=RealDictCursor)
+        cursor.execute("""
+            SELECT customer_id, purchase_date, amount
+            FROM purchases
+            ORDER BY customer_id, purchase_date ASC
+        """)
+        
+        purchases = cursor.fetchall()
+        cursor.close()
+        return purchases
+    finally:
+        if should_close:
+            conn.close()
+
+def save_clv_prediction(prediction_data, conn=None):
+    """Save CLV prediction to database"""
+    should_close = False
+    if conn is None:
+        conn = get_db_connection()
+        should_close = True
+    
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT INTO clv_predictions (
+                customer_id, recency, frequency, monetary, rfm_score,
+                r_score, f_score, m_score,
+                predicted_transactions, predicted_avg_value, predicted_clv,
+                confidence, is_reliable, last_updated
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
+            ON CONFLICT (customer_id) 
+            DO UPDATE SET
+                recency = EXCLUDED.recency,
+                frequency = EXCLUDED.frequency,
+                monetary = EXCLUDED.monetary,
+                rfm_score = EXCLUDED.rfm_score,
+                r_score = EXCLUDED.r_score,
+                f_score = EXCLUDED.f_score,
+                m_score = EXCLUDED.m_score,
+                predicted_transactions = EXCLUDED.predicted_transactions,
+                predicted_avg_value = EXCLUDED.predicted_avg_value,
+                predicted_clv = EXCLUDED.predicted_clv,
+                confidence = EXCLUDED.confidence,
+                is_reliable = EXCLUDED.is_reliable,
+                last_updated = NOW()
+        """, (
+            prediction_data['customer_id'],
+            prediction_data['recency'],
+            prediction_data['frequency'],
+            prediction_data['monetary'],
+            prediction_data['rfm_score'],
+            prediction_data['r_score'],
+            prediction_data['f_score'],
+            prediction_data['m_score'],
+            prediction_data['predicted_transactions'],
+            prediction_data['predicted_avg_value'],
+            prediction_data['predicted_clv'],
+            prediction_data['confidence'],
+            prediction_data['is_reliable']
+        ))
+        
+        conn.commit()
+        cursor.close()
+    finally:
+        if should_close:
+            conn.close()
+
+def get_all_customer_ids(conn=None):
+    """Get all customer IDs"""
+    should_close = False
+    if conn is None:
+        conn = get_db_connection()
+        should_close = True
+    
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT DISTINCT customer_id FROM purchases")
+        customer_ids = [row[0] for row in cursor.fetchall()]
+        cursor.close()
+        return customer_ids
+    finally:
+        if should_close:
+            conn.close()
+
+
+
+
+---------------------
+FILE: mlservice/src/scripts/train_pretrained_model.py
+---------------------
+"""
+Script to train models on Online Retail dataset and save them.
+Run this once to create pre-trained models.
+"""
+
+import pandas as pd
+import numpy as np
+from lifetimes import BetaGeoFitter, GammaGammaFitter
+from lifetimes.utils import summary_data_from_transaction_data
+import dill                # ✔ Use dill directly (NO pickle alias)
+import os
+from datetime import datetime
+
+
+# ---------------------------------------------------------
+# DATA PREPARATION
+# ---------------------------------------------------------
+def prepare_online_retail_data(csv_path):
+    print("Loading Online Retail dataset...")
+    df = pd.read_csv(csv_path, encoding='ISO-8859-1')
+
+    print(f"Original data: {len(df)} rows")
+
+    # Clean data
+    df = df[df['CustomerID'].notna()]
+    df = df[df['Quantity'] > 0]
+    df = df[df['UnitPrice'] > 0]
+
+    print(f"After cleaning: {len(df)} rows")
+
+    # Transaction amount
+    df['Amount'] = df['Quantity'] * df['UnitPrice']
+
+    # Convert dates safely
+    df['InvoiceDate'] = pd.to_datetime(df['InvoiceDate'], errors='coerce')
+    df = df[df['InvoiceDate'].notna()]
+
+    # Aggregate to invoice level
+    transactions = df.groupby(['CustomerID', 'InvoiceDate']).agg({
+        'Amount': 'sum'
+    }).reset_index()
+
+    transactions.columns = ['customer_id', 'purchase_date', 'amount']
+
+    print(f"Total transactions: {len(transactions)}")
+    print(f"Total customers: {transactions['customer_id'].nunique()}")
+
+    return transactions
+
+
+# ---------------------------------------------------------
+# MODEL TRAINING
+# ---------------------------------------------------------
+def train_models(transactions_df, observation_period_end='2011-09-01'):
+    print("\nPreparing data for model training...")
+
+    observation_date = pd.to_datetime(observation_period_end)
+
+    # Train before observation period
+    train_data = transactions_df[transactions_df['purchase_date'] < observation_date].copy()
+    print(f"Training data: {len(train_data)} transactions")
+
+    # Create RFM summary
+    rfm = summary_data_from_transaction_data(
+        train_data,
+        'customer_id',
+        'purchase_date',
+        monetary_value_col='amount',
+        observation_period_end=observation_period_end
+    )
+
+    print(f"RFM Summary: {len(rfm)} customers")
+    print(f"Average frequency: {rfm['frequency'].mean():.2f}")
+    print(f"Average recency: {rfm['recency'].mean():.2f}")
+    print(f"Average monetary: {rfm['monetary_value'].mean():.2f}")
+
+    # BG/NBD Model
+    print("\nTraining BG/NBD model...")
+    bgf = BetaGeoFitter(penalizer_coef=0.01)
+    bgf.fit(rfm['frequency'], rfm['recency'], rfm['T'])
+    print("✓ BG/NBD model trained")
+
+    # Gamma-Gamma Model (repeat customers only)
+    print("\nTraining Gamma-Gamma model...")
+    repeat_customers = rfm[rfm['frequency'] > 0]
+    print(f"Repeat customers: {len(repeat_customers)}")
+
+    ggf = GammaGammaFitter(penalizer_coef=0.01)
+    ggf.fit(repeat_customers['frequency'], repeat_customers['monetary_value'])
+    print("✓ Gamma-Gamma model trained")
+
+    # Calibration test
+    print("\nCalculating calibration statistics...")
+    _ = bgf.conditional_expected_number_of_purchases_up_to_time(
+        90,
+        repeat_customers['frequency'],
+        repeat_customers['recency'],
+        repeat_customers['T']
+    )
+
+    stats = {
+        'training_date': datetime.now().isoformat(),
+        'training_customers': len(rfm),
+        'observation_period_end': observation_period_end,
+        'avg_frequency': float(rfm['frequency'].mean()),
+        'avg_recency': float(rfm['recency'].mean()),
+        'avg_monetary': float(rfm['monetary_value'].mean()),
+        'purchase_calibration': 1.0,
+        'value_calibration': 1.0,
+        'model_version': '1.0'
+    }
+
+    return bgf, ggf, stats
+
+
+# ---------------------------------------------------------
+# SAVING MODELS — FIXED WITH DILL ONLY
+# ---------------------------------------------------------
+def save_models(bgf, ggf, stats, output_dir='pretrained_models'):
+    """
+    Save models using dill — NOT pickle — to avoid lambda pickling error.
+    """
+    os.makedirs(output_dir, exist_ok=True)
+
+    bgf_path = os.path.join(output_dir, 'bgf_model.pkl')
+    ggf_path = os.path.join(output_dir, 'ggf_model.pkl')
+    stats_path = os.path.join(output_dir, 'model_stats.pkl')
+
+    # ✔ Use dill.dump explicitly — NO aliasing
+    with open(bgf_path, 'wb') as f:
+        dill.dump(bgf, f)
+
+    with open(ggf_path, 'wb') as f:
+        dill.dump(ggf, f)
+
+    with open(stats_path, 'wb') as f:
+        dill.dump(stats, f)
+
+    print("\n✓ Models saved to:", output_dir)
+    print("  - bgf_model.pkl")
+    print("  - ggf_model.pkl")
+    print("  - model_stats.pkl")
+
+
+# ---------------------------------------------------------
+# MAIN
+# ---------------------------------------------------------
+if __name__ == '__main__':
+    CSV_PATH = 'online_retail.csv'
+
+    if not os.path.exists(CSV_PATH):
+        print(f"Error: {CSV_PATH} not found!")
+        exit(1)
+
+    transactions = prepare_online_retail_data(CSV_PATH)
+    bgf, ggf, stats = train_models(transactions)
+    save_models(bgf, ggf, stats)
+
+    print("\n✓ Training complete!")
+    print("\nTo use pre-trained models, set in .env:")
+    print("USE_PRETRAINED_MODEL=true")
+
+
+
+
+---------------------
+FILE: mlservice/src/app.py
+---------------------
+from flask import Flask, request, jsonify
+from flask_cors import CORS
+from dotenv import load_dotenv
+import os
+import sys
+
+# Add parent directory to path for imports
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from models.pretrained_clv_predictor import PretrainedCLVPredictor
+from models.rfm_calculator import RFMCalculator
+from models.model_trainer import ModelTrainer
+from utils.database import fetch_customer_purchases
+
+load_dotenv()
+
+app = Flask(__name__)
+CORS(app)
+
+predictor = PretrainedCLVPredictor(use_pretrained=True)
+rfm_calculator = RFMCalculator()
+trainer = ModelTrainer()
+
+@app.route('/health', methods=['GET'])
+def health_check():
+    """Health check endpoint"""
+    return jsonify({'status': 'OK', 'service': 'ML Service'}), 200
+
+@app.route('/predict/clv', methods=['POST'])
+def predict_clv():
+    """
+    Predict CLV for a customer
+    
+    Request body:
+    {
+        "customer_id": 123,
+        "purchases": [{"customer_id": 123, "purchase_date": "2024-01-01", "amount": 100.0}, ...]
+    }
+    """
+    try:
+        data = request.get_json()
+        
+        if not data or 'customer_id' not in data:
+            return jsonify({'error': 'customer_id is required'}), 400
+        
+        customer_id = data['customer_id']
+        purchases = data.get('purchases', [])
+        
+        # If no purchases provided, fetch from database
+        if not purchases:
+            purchases = fetch_customer_purchases(customer_id)
+        
+        result = predictor.predict_clv(customer_id, purchases)
+        
+        return jsonify(result), 200
+        
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+@app.route('/calculate/rfm', methods=['POST'])
+def calculate_rfm():
+    """
+    Calculate RFM scores
+    
+    Request body:
+    {
+        "customer_id": 123,
+        "purchases": [{"customer_id": 123, "purchase_date": "2024-01-01", "amount": 100.0}, ...]
+    }
+    """
+    try:
+        data = request.get_json()
+        
+        if not data or 'customer_id' not in data:
+            return jsonify({'error': 'customer_id is required'}), 400
+        
+        customer_id = data['customer_id']
+        purchases = data.get('purchases', [])
+        
+        if not purchases:
+            purchases = fetch_customer_purchases(customer_id)
+        
+        result = rfm_calculator.calculate_for_customer(customer_id, purchases)
+        
+        return jsonify(result), 200
+        
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+@app.route('/batch/update', methods=['POST'])
+def batch_update():
+    """Trigger batch update of all CLV predictions"""
+    try:
+        result = trainer.batch_update_predictions()
+        return jsonify(result), 200
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+if __name__ == '__main__':
+    port = int(os.getenv('FLASK_PORT', 5001))
+    app.run(host='0.0.0.0', port=port, debug=True)
+
+
+
+---------------------
+FILE: mlservice/src/scheduler.py
+---------------------
+import schedule
+import time
+import os
+from dotenv import load_dotenv
+from models.model_trainer import ModelTrainer
+
+load_dotenv()
+
+def run_batch_update():
+    """Run batch CLV prediction update"""
+    print("\n" + "="*50)
+    print("Running scheduled batch CLV update...")
+    print("="*50)
+    
+    trainer = ModelTrainer()
+    result = trainer.batch_update_predictions()
+    
+    print("\n" + "="*50)
+    print(f"Batch update completed: {result['message']}")
+    print("="*50 + "\n")
+
+def main():
+    """Main scheduler loop"""
+    # Get schedule interval from environment (in hours)
+    schedule_hours = int(os.getenv('BATCH_SCHEDULE_HOURS', 24))
+    
+    print(f"CLV Batch Prediction Scheduler Started")
+    print(f"Will run every {schedule_hours} hours")
+    print("-"*50)
+    
+    # Schedule the job
+    schedule.every(schedule_hours).hours.do(run_batch_update)
+    
+    # Run immediately on start
+    run_batch_update()
+    
+    # Keep running
+    while True:
+        schedule.run_pending()
+        time.sleep(60)  # Check every minute
+
+if __name__ == '__main__':
+    main()
+
+
+
+
+---------------------
+FILE: mlservice/requirements.txt
+---------------------
+
+flask==3.0.0
+flask-cors==4.0.0
+pandas==2.1.4
+numpy==1.26.2
+lifetimes==0.11.3
+scipy==1.11.4
+psycopg2-binary==2.9.9
+python-dotenv==1.0.0
+requests==2.31.0
+schedule==1.2.0
+
+
+
+
+---------------------
+FILE: mlservice/.env
+---------------------
+
+DB_HOST=localhost
+
+DB_PORT=5432
+
+DB_NAME=clv_shopping_db
+
+DB_USER=clvuser
+
+DB_PASSWORD=clvpassword
+
+FLASK_PORT=5001
+
+BATCH_SCHEDULE_HOURS=24
+
+#MIN_PURCHASES_FOR_PREDICTION=3
+
+# Prediction horizon (in months)
+PREDICTION_PERIOD_MONTHS=3
+
+# Minimum purchases required
+MIN_PURCHASES_FOR_PREDICTION=1
+#works even for 1 purchase
+
+# Use pre-trained model
+USE_PRETRAINED_MODEL=true
+
+
+
+
+---------------------
+FILE: frontend/public/index.html
+---------------------
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#000000" />
+    <meta name="description" content="CLV Shopping App - Customer Lifetime Value Prediction" />
+    <title>CLV Shopping App</title>
+  </head>
+  <body>
+    <noscript>You need to enable JavaScript to run this app.</noscript>
+    <div id="root"></div>
+  </body>
+</html>
+
+
+
+---------------------
+FILE: frontend/src/components/common/Navbar.jsx
+---------------------
+import React from 'react';
+import { Link } from 'react-router-dom';
+import { ShoppingCart, Users, BarChart3 } from 'lucide-react';
+
+const Navbar = () => {
+  return (
+    <nav style={{
+      backgroundColor: '#2563eb',
+      color: 'white',
+      padding: '1rem 2rem',
+      display: 'flex',
+      justifyContent: 'space-between',
+      alignItems: 'center',
+      boxShadow: '0 2px 4px rgba(0,0,0,0.1)'
+    }}>
+      <Link to="/" style={{ textDecoration: 'none', color: 'white' }}>
+        <h1 style={{ margin: 0, fontSize: '1.5rem', fontWeight: 'bold' }}>
+          CLV Shopping
+        </h1>
+      </Link>
+      
+      <div style={{ display: 'flex', gap: '2rem' }}>
+        <Link to="/" style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: '0.5rem',
+          color: 'white',
+          textDecoration: 'none',
+          transition: 'opacity 0.2s'
+        }}>
+          <ShoppingCart size={20} />
+          <span>Shop</span>
+        </Link>
+        
+        <Link to="/profile" style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: '0.5rem',
+          color: 'white',
+          textDecoration: 'none'
+        }}>
+          <Users size={20} />
+          <span>Profile</span>
+        </Link>
+        
+        <Link to="/admin" style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: '0.5rem',
+          color: 'white',
+          textDecoration: 'none'
+        }}>
+          <BarChart3 size={20} />
+          <span>Admin</span>
+        </Link>
+      </div>
+    </nav>
+  );
+};
+
+export default Navbar;
+
+
+
+---------------------
+FILE: frontend/src/components/common/Loading.jsx
+---------------------
+import React from 'react';
+
+const Loading = ({ message = 'Loading...' }) => {
+  return (
+    <div style={{
+      display: 'flex',
+      flexDirection: 'column',
+      alignItems: 'center',
+      justifyContent: 'center',
+      padding: '3rem',
+      gap: '1rem'
+    }}>
+      <div style={{
+        border: '4px solid #f3f3f3',
+        borderTop: '4px solid #2563eb',
+        borderRadius: '50%',
+        width: '50px',
+        height: '50px',
+        animation: 'spin 1s linear infinite'
+      }} />
+      <p style={{ color: '#666', fontSize: '1.1rem' }}>{message}</p>
+      <style>{`
+        @keyframes spin {
+          0% { transform: rotate(0deg); }
+          100% { transform: rotate(360deg); }
+        }
+      `}</style>
+    </div>
+  );
+};
+
+export default Loading;
+
+
+
+---------------------
+FILE: frontend/src/components/shop/ProductList.jsx
+---------------------
+import React, { useState, useEffect } from 'react';
+import { ShoppingCart, User, UserPlus, LogIn, Eye, EyeOff } from 'lucide-react';
+import ProductCard from './ProductCard';
+import Cart from './Cart';
+import { getAllProducts, createPurchase, createCustomer, loginCustomer } from '../../services/api';
+import Loading from '../common/Loading';
+
+const ProductList = () => {
+  const [products, setProducts] = useState([]);
+  const [cart, setCart] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [cartOpen, setCartOpen] = useState(false);
+  const [customerEmail, setCustomerEmail] = useState(localStorage.getItem('customerEmail') || '');
+  const [customerName, setCustomerName] = useState(localStorage.getItem('customerName') || '');
+  const [customerPassword, setCustomerPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [customerId, setCustomerId] = useState(localStorage.getItem('customerId') || null);
+  const [showLogin, setShowLogin] = useState(!customerId);
+  const [isRegistering, setIsRegistering] = useState(true);
+
+  useEffect(() => {
+    fetchProducts();
+  }, []);
+
+  const fetchProducts = async () => {
+    try {
+      const response = await getAllProducts();
+      setProducts(response.data);
+      setLoading(false);
+    } catch (error) {
+      console.error('Error fetching products:', error);
+      setLoading(false);
+    }
+  };
+
+  const handleAuth = async (e) => {
+    e.preventDefault();
+    
+    try {
+      if (isRegistering) {
+        // REGISTER - Create new customer with password
+        if (customerPassword.length < 6) {
+          alert('❌ Password must be at least 6 characters long');
+          return;
+        }
+
+        try {
+          const response = await createCustomer({ 
+            name: customerName, 
+            email: customerEmail,
+            password: customerPassword 
+          });
+          const customer = response.data;
+          
+          setCustomerId(customer.id);
+          localStorage.setItem('customerId', customer.id);
+          localStorage.setItem('customerEmail', customerEmail);
+          localStorage.setItem('customerName', customer.name);
+          setShowLogin(false);
+          setCustomerPassword(''); // Clear password
+          alert('✅ Registration successful! Welcome to CLV Shopping!');
+        } catch (error) {
+          if (error.response && error.response.status === 400) {
+            alert('❌ ' + error.response.data.error);
+            if (error.response.data.error === 'Email already exists') {
+              setIsRegistering(false); // Switch to login mode
+            }
+          } else {
+            throw error;
+          }
+        }
+      } else {
+        // LOGIN - Verify credentials
+        try {
+          const response = await loginCustomer({ 
+            email: customerEmail,
+            password: customerPassword 
+          });
+          const customer = response.data;
+          
+          setCustomerId(customer.id);
+          localStorage.setItem('customerId', customer.id);
+          localStorage.setItem('customerEmail', customerEmail);
+          localStorage.setItem('customerName', customer.name);
+          setCustomerName(customer.name);
+          setShowLogin(false);
+          setCustomerPassword(''); // Clear password
+          alert(`✅ Welcome back, ${customer.name}!`);
+        } catch (error) {
+          if (error.response && error.response.status === 401) {
+            alert('❌ Invalid email or password');
+          } else if (error.response && error.response.status === 400) {
+            alert('❌ ' + error.response.data.error);
+          } else {
+            alert('❌ Email not found. Please register first.');
+            setIsRegistering(true);
+          }
+        }
+      }
+    } catch (error) {
+      alert('❌ Error during authentication. Please try again.');
+      console.error(error);
+    }
+  };
+
+  const addToCart = (product) => {
+    const existing = cart.find(item => item.id === product.id);
+    
+    if (existing) {
+      setCart(cart.map(item =>
+        item.id === product.id
+          ? { ...item, quantity: item.quantity + 1 }
+          : item
+      ));
+    } else {
+      setCart([...cart, { ...product, quantity: 1 }]);
+    }
+    
+    setCartOpen(true);
+  };
+
+  const removeFromCart = (productId) => {
+    setCart(cart.filter(item => item.id !== productId));
+  };
+
+  const handleCheckout = async () => {
+    if (!customerId) {
+      alert('Please login first');
+      setShowLogin(true);
+      return;
+    }
+
+    try {
+      for (const item of cart) {
+        await createPurchase({
+          customer_id: parseInt(customerId),
+          product_id: item.id,
+          quantity: item.quantity
+        });
+      }
+      
+      alert('Purchase successful!');
+      setCart([]);
+      setCartOpen(false);
+      fetchProducts();
+    } catch (error) {
+      alert('Error completing purchase. Please try again.');
+      console.error(error);
+    }
+  };
+
+  if (showLogin) {
+    return (
+      <div style={{
+        maxWidth: '450px',
+        margin: '4rem auto',
+        padding: '2rem',
+        border: '1px solid #e5e7eb',
+        borderRadius: '8px',
+        boxShadow: '0 2px 4px rgba(0,0,0,0.1)'
+      }}>
+        {/* Header with tabs */}
+        <div style={{ marginBottom: '2rem' }}>
+          <div style={{
+            display: 'flex',
+            gap: '1rem',
+            borderBottom: '2px solid #e5e7eb',
+            marginBottom: '1.5rem'
+          }}>
+            <button
+              onClick={() => setIsRegistering(true)}
+              style={{
+                flex: 1,
+                padding: '1rem',
+                border: 'none',
+                backgroundColor: 'transparent',
+                borderBottom: isRegistering ? '3px solid #2563eb' : 'none',
+                color: isRegistering ? '#2563eb' : '#666',
+                fontWeight: isRegistering ? '600' : '400',
+                cursor: 'pointer',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: '0.5rem',
+                fontSize: '1rem',
+                transition: 'all 0.2s'
+              }}
+            >
+              <UserPlus size={20} />
+              Register
+            </button>
+            
+            <button
+              onClick={() => setIsRegistering(false)}
+              style={{
+                flex: 1,
+                padding: '1rem',
+                border: 'none',
+                backgroundColor: 'transparent',
+                borderBottom: !isRegistering ? '3px solid #2563eb' : 'none',
+                color: !isRegistering ? '#2563eb' : '#666',
+                fontWeight: !isRegistering ? '600' : '400',
+                cursor: 'pointer',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: '0.5rem',
+                fontSize: '1rem',
+                transition: 'all 0.2s'
+              }}
+            >
+              <LogIn size={20} />
+              Login
+            </button>
+          </div>
+          
+          <h2 style={{ 
+            margin: 0, 
+            display: 'flex', 
+            alignItems: 'center', 
+            gap: '0.5rem',
+            color: '#1f2937'
+          }}>
+            {isRegistering ? (
+              <>
+                <UserPlus size={24} />
+                Create Account
+              </>
+            ) : (
+              <>
+                <LogIn size={24} />
+                Welcome Back
+              </>
+            )}
+          </h2>
+          <p style={{ 
+            margin: '0.5rem 0 0 0', 
+            color: '#666',
+            fontSize: '0.875rem'
+          }}>
+            {isRegistering 
+              ? 'Join us to start shopping and track your customer value'
+              : 'Login to continue shopping and view your insights'
+            }
+          </p>
+        </div>
+        
+        <form onSubmit={handleAuth}>
+          {/* Name field - only for registration */}
+          {isRegistering && (
+            <div style={{ marginBottom: '1rem' }}>
+              <label style={{ 
+                display: 'block', 
+                marginBottom: '0.5rem', 
+                fontWeight: '500',
+                color: '#374151'
+              }}>
+                Full Name <span style={{ color: '#ef4444' }}>*</span>
+              </label>
+              <input
+                type="text"
+                value={customerName}
+                onChange={(e) => setCustomerName(e.target.value)}
+                required={isRegistering}
+                placeholder="Enter your name"
+                style={{
+                  width: '100%',
+                  padding: '0.75rem',
+                  border: '1px solid #d1d5db',
+                  borderRadius: '6px',
+                  fontSize: '1rem',
+                  transition: 'border-color 0.2s'
+                }}
+                onFocus={(e) => e.target.style.borderColor = '#2563eb'}
+                onBlur={(e) => e.target.style.borderColor = '#d1d5db'}
+              />
+            </div>
+          )}
+          
+          {/* Email field */}
+          <div style={{ marginBottom: '1rem' }}>
+            <label style={{ 
+              display: 'block', 
+              marginBottom: '0.5rem', 
+              fontWeight: '500',
+              color: '#374151'
+            }}>
+              Email Address <span style={{ color: '#ef4444' }}>*</span>
+            </label>
+            <input
+              type="email"
+              value={customerEmail}
+              onChange={(e) => setCustomerEmail(e.target.value)}
+              required
+              placeholder="your.email@example.com"
+              style={{
+                width: '100%',
+                padding: '0.75rem',
+                border: '1px solid #d1d5db',
+                borderRadius: '6px',
+                fontSize: '1rem',
+                transition: 'border-color 0.2s'
+              }}
+              onFocus={(e) => e.target.style.borderColor = '#2563eb'}
+              onBlur={(e) => e.target.style.borderColor = '#d1d5db'}
+            />
+          </div>
+
+          {/* Password field */}
+          <div style={{ marginBottom: '1.5rem' }}>
+            <label style={{ 
+              display: 'block', 
+              marginBottom: '0.5rem', 
+              fontWeight: '500',
+              color: '#374151'
+            }}>
+              Password <span style={{ color: '#ef4444' }}>*</span>
+            </label>
+            <div style={{ position: 'relative' }}>
+              <input
+                type={showPassword ? 'text' : 'password'}
+                value={customerPassword}
+                onChange={(e) => setCustomerPassword(e.target.value)}
+                required
+                placeholder={isRegistering ? 'At least 6 characters' : 'Enter your password'}
+                minLength={isRegistering ? 6 : undefined}
+                style={{
+                  width: '100%',
+                  padding: '0.75rem',
+                  paddingRight: '3rem',
+                  border: '1px solid #d1d5db',
+                  borderRadius: '6px',
+                  fontSize: '1rem',
+                  transition: 'border-color 0.2s'
+                }}
+                onFocus={(e) => e.target.style.borderColor = '#2563eb'}
+                onBlur={(e) => e.target.style.borderColor = '#d1d5db'}
+              />
+              <button
+                type="button"
+                onClick={() => setShowPassword(!showPassword)}
+                style={{
+                  position: 'absolute',
+                  right: '0.75rem',
+                  top: '50%',
+                  transform: 'translateY(-50%)',
+                  background: 'none',
+                  border: 'none',
+                  cursor: 'pointer',
+                  color: '#666',
+                  padding: '0.25rem'
+                }}
+              >
+                {showPassword ? <EyeOff size={20} /> : <Eye size={20} />}
+              </button>
+            </div>
+            {isRegistering && (
+              <p style={{ 
+                margin: '0.5rem 0 0 0', 
+                fontSize: '0.75rem', 
+                color: '#666' 
+              }}>
+                Password must be at least 6 characters long
+              </p>
+            )}
+          </div>
+          
+          {/* Submit button */}
+          <button
+            type="submit"
+            style={{
+              width: '100%',
+              backgroundColor: '#2563eb',
+              color: 'white',
+              border: 'none',
+              borderRadius: '6px',
+              padding: '0.875rem',
+              fontSize: '1rem',
+              fontWeight: '600',
+              cursor: 'pointer',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: '0.5rem',
+              transition: 'background-color 0.2s'
+            }}
+            onMouseOver={(e) => e.currentTarget.style.backgroundColor = '#1d4ed8'}
+            onMouseOut={(e) => e.currentTarget.style.backgroundColor = '#2563eb'}
+          >
+            {isRegistering ? (
+              <>
+                <UserPlus size={20} />
+                Create Account
+              </>
+            ) : (
+              <>
+                <LogIn size={20} />
+                Login
+              </>
+            )}
+          </button>
+          
+          {/* Toggle hint */}
+          <p style={{
+            marginTop: '1.5rem',
+            textAlign: 'center',
+            color: '#666',
+            fontSize: '0.875rem'
+          }}>
+            {isRegistering ? (
+              <>
+                Already have an account?{' '}
+                <span
+                  onClick={() => setIsRegistering(false)}
+                  style={{
+                    color: '#2563eb',
+                    cursor: 'pointer',
+                    fontWeight: '500',
+                    textDecoration: 'underline'
+                  }}
+                >
+                  Login here
+                </span>
+              </>
+            ) : (
+              <>
+                Don't have an account?{' '}
+                <span
+                  onClick={() => setIsRegistering(true)}
+                  style={{
+                    color: '#2563eb',
+                    cursor: 'pointer',
+                    fontWeight: '500',
+                    textDecoration: 'underline'
+                  }}
+                >
+                  Register here
+                </span>
+              </>
+            )}
+          </p>
+        </form>
+      </div>
+    );
+  }
+
+  if (loading) return <Loading message="Loading products..." />;
+
+  return (
+    <div style={{ padding: '2rem', maxWidth: '1200px', margin: '0 auto' }}>
+      <div style={{
+        display: 'flex',
+        justifyContent: 'space-between',
+        alignItems: 'center',
+        marginBottom: '2rem'
+      }}>
+        <h2 style={{ margin: 0 }}>Our Products</h2>
+        
+        <button
+          onClick={() => setCartOpen(!cartOpen)}
+          style={{
+            backgroundColor: '#2563eb',
+            color: 'white',
+            border: 'none',
+            borderRadius: '6px',
+            padding: '0.75rem 1.5rem',
+            cursor: 'pointer',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '0.5rem',
+            fontSize: '1rem',
+            position: 'relative'
+          }}
+        >
+          <ShoppingCart size={20} />
+          Cart
+          {cart.length > 0 && (
+            <span style={{
+              backgroundColor: '#ef4444',
+              color: 'white',
+              borderRadius: '50%',
+              width: '24px',
+              height: '24px',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              fontSize: '0.75rem',
+              fontWeight: 'bold',
+              position: 'absolute',
+              top: '-8px',
+              right: '-8px'
+            }}>
+              {cart.length}
+            </span>
+          )}
+        </button>
+      </div>
+      
+      <div style={{
+        display: 'grid',
+        gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))',
+        gap: '1.5rem'
+      }}>
+        {products.map(product => (
+          <ProductCard
+            key={product.id}
+            product={product}
+            onAddToCart={addToCart}
+          />
+        ))}
+      </div>
+      
+      {cartOpen && (
+        <>
+          <div
+            onClick={() => setCartOpen(false)}
+            style={{
+              position: 'fixed',
+              top: 0,
+              left: 0,
+              right: 0,
+              bottom: 0,
+              backgroundColor: 'rgba(0,0,0,0.5)',
+              zIndex: 999
+            }}
+          />
+          <Cart
+            items={cart}
+            onRemove={removeFromCart}
+            onCheckout={handleCheckout}
+            onClose={() => setCartOpen(false)}
+          />
+        </>
+      )}
+    </div>
+  );
+};
+
+export default ProductList;
+
+
+
+---------------------
+FILE: frontend/src/components/shop/ProductCard.jsx
+---------------------
+import React from 'react';
+import { ShoppingCart } from 'lucide-react';
+
+const ProductCard = ({ product, onAddToCart }) => {
+  return (
+    <div style={{
+      border: '1px solid #e5e7eb',
+      borderRadius: '8px',
+      padding: '1.5rem',
+      display: 'flex',
+      flexDirection: 'column',
+      gap: '1rem',
+      transition: 'box-shadow 0.2s',
+      cursor: 'pointer'
+    }}
+    onMouseOver={(e) => e.currentTarget.style.boxShadow = '0 4px 6px rgba(0,0,0,0.1)'}
+    onMouseOut={(e) => e.currentTarget.style.boxShadow = 'none'}
+    >
+      <h3 style={{ margin: 0, fontSize: '1.25rem' }}>{product.name}</h3>
+      <p style={{ color: '#666', margin: 0, flex: 1 }}>{product.description}</p>
+      
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <div>
+          <p style={{ 
+            fontSize: '1.5rem', 
+            fontWeight: 'bold', 
+            color: '#2563eb',
+            margin: 0 
+          }}>
+            ${parseFloat(product.price).toFixed(2)}
+          </p>
+          <p style={{ fontSize: '0.875rem', color: '#666', margin: '0.25rem 0 0 0' }}>
+            Stock: {product.stock}
+          </p>
+        </div>
+        
+        <button
+          onClick={() => onAddToCart(product)}
+          disabled={product.stock === 0}
+          style={{
+            backgroundColor: product.stock === 0 ? '#d1d5db' : '#2563eb',
+            color: 'white',
+            border: 'none',
+            borderRadius: '6px',
+            padding: '0.75rem 1rem',
+            cursor: product.stock === 0 ? 'not-allowed' : 'pointer',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '0.5rem',
+            fontSize: '1rem',
+            transition: 'background-color 0.2s'
+          }}
+          onMouseOver={(e) => {
+            if (product.stock > 0) e.currentTarget.style.backgroundColor = '#1d4ed8';
+          }}
+          onMouseOut={(e) => {
+            if (product.stock > 0) e.currentTarget.style.backgroundColor = '#2563eb';
+          }}
+        >
+          <ShoppingCart size={18} />
+          {product.stock === 0 ? 'Out of Stock' : 'Add to Cart'}
+        </button>
+      </div>
+    </div>
+  );
+};
+
+export default ProductCard;
+
+
+
+---------------------
+FILE: frontend/src/components/shop/Cart.jsx
+---------------------
+import React from 'react';
+import { X, ShoppingBag } from 'lucide-react';
+
+const Cart = ({ items, onRemove, onCheckout, onClose }) => {
+  const total = items.reduce((sum, item) => sum + (item.price * item.quantity), 0);
+  
+  return (
+    <div style={{
+      position: 'fixed',
+      top: 0,
+      right: 0,
+      height: '100vh',
+      width: '400px',
+      backgroundColor: 'white',
+      boxShadow: '-2px 0 10px rgba(0,0,0,0.1)',
+      padding: '2rem',
+      display: 'flex',
+      flexDirection: 'column',
+      zIndex: 1000
+    }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '2rem' }}>
+        <h2 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+          <ShoppingBag size={24} />
+          Your Cart
+        </h2>
+        <button
+          onClick={onClose}
+          style={{
+            background: 'none',
+            border: 'none',
+            cursor: 'pointer',
+            padding: '0.5rem'
+          }}
+        >
+          <X size={24} />
+        </button>
+      </div>
+      
+      {items.length === 0 ? (
+        <p style={{ color: '#666', textAlign: 'center', marginTop: '2rem' }}>
+          Your cart is empty
+        </p>
+      ) : (
+        <>
+          <div style={{ flex: 1, overflowY: 'auto' }}>
+            {items.map((item) => (
+              <div key={item.id} style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                padding: '1rem',
+                borderBottom: '1px solid #e5e7eb'
+              }}>
+                <div style={{ flex: 1 }}>
+                  <h4 style={{ margin: '0 0 0.5rem 0' }}>{item.name}</h4>
+                  <p style={{ margin: 0, color: '#666' }}>
+                    ${parseFloat(item.price).toFixed(2)} × {item.quantity}
+                  </p>
+                </div>
+                
+                <div style={{ display: 'flex', alignItems: 'center', gap: '1rem' }}>
+                  <p style={{ fontWeight: 'bold', margin: 0 }}>
+                    ${(item.price * item.quantity).toFixed(2)}
+                  </p>
+                  <button
+                    onClick={() => onRemove(item.id)}
+                    style={{
+                      background: 'none',
+                      border: 'none',
+                      color: '#ef4444',
+                      cursor: 'pointer',
+                      padding: '0.25rem'
+                    }}
+                  >
+                    <X size={18} />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+          
+          <div style={{ marginTop: '2rem', paddingTop: '1rem', borderTop: '2px solid #e5e7eb' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '1rem' }}>
+              <h3 style={{ margin: 0 }}>Total:</h3>
+              <h3 style={{ margin: 0, color: '#2563eb' }}>
+                ${total.toFixed(2)}
+              </h3>
+            </div>
+            
+            <button
+              onClick={onCheckout}
+              style={{
+                width: '100%',
+                backgroundColor: '#10b981',
+                color: 'white',
+                border: 'none',
+                borderRadius: '6px',
+                padding: '1rem',
+                fontSize: '1.125rem',
+                fontWeight: 'bold',
+                cursor: 'pointer',
+                transition: 'background-color 0.2s'
+              }}
+              onMouseOver={(e) => e.currentTarget.style.backgroundColor = '#059669'}
+              onMouseOut={(e) => e.currentTarget.style.backgroundColor = '#10b981'}
+            >
+              Checkout
+            </button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+};
+
+export default Cart;
+
+
+
+---------------------
+FILE: frontend/src/components/customer/CustomerProfile.jsx
+---------------------
+import React, { useState, useEffect } from 'react';
+import { User, LogOut } from 'lucide-react';
+import { getCustomer } from '../../services/api';
+import PurchaseHistory from './PurchaseHistory';
+import CLVInsights from './CLVInsights';
+import Loading from '../common/Loading';
+
+const CustomerProfile = () => {
+  const [customer, setCustomer] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const customerId = localStorage.getItem('customerId');
+
+  useEffect(() => {
+    if (customerId) {
+      fetchCustomer();
+    } else {
+      setLoading(false);
+    }
+  }, [customerId]);
+
+  const fetchCustomer = async () => {
+    try {
+      const response = await getCustomer(customerId);
+      setCustomer(response.data);
+      setLoading(false);
+    } catch (error) {
+      console.error('Error fetching customer:', error);
+      setLoading(false);
+    }
+  };
+
+  const handleLogout = () => {
+    localStorage.removeItem('customerId');
+    localStorage.removeItem('customerEmail');
+    localStorage.removeItem('customerName');
+    window.location.href = '/';
+  };
+
+  if (loading) return <Loading message="Loading profile..." />;
+
+  if (!customerId || !customer) {
+    return (
+      <div style={{
+        textAlign: 'center',
+        padding: '4rem',
+        color: '#666'
+      }}>
+        <p>Please login from the shop page to view your profile.</p>
+      </div>
+    );
+  }
+
+  return (
+    <div style={{ padding: '2rem', maxWidth: '1200px', margin: '0 auto' }}>
+      <div style={{
+        backgroundColor: 'white',
+        borderRadius: '8px',
+        padding: '2rem',
+        marginBottom: '2rem',
+        boxShadow: '0 1px 3px rgba(0,0,0,0.1)',
+        display: 'flex',
+        justifyContent: 'space-between',
+        alignItems: 'center'
+      }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '1rem' }}>
+          <div style={{
+            width: '60px',
+            height: '60px',
+            borderRadius: '50%',
+            backgroundColor: '#dbeafe',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center'
+          }}>
+            <User size={30} color="#2563eb" />
+          </div>
+          <div>
+            <h2 style={{ margin: 0 }}>{customer.name}</h2>
+            <p style={{ margin: '0.25rem 0 0 0', color: '#666' }}>{customer.email}</p>
+            <p style={{ margin: '0.25rem 0 0 0', fontSize: '0.875rem', color: '#666' }}>
+              Member since {new Date(customer.created_at).toLocaleDateString()}
+            </p>
+          </div>
+        </div>
+
+        <button
+          onClick={handleLogout}
+          style={{
+            backgroundColor: '#ef4444',
+            color: 'white',
+            border: 'none',
+            borderRadius: '6px',
+            padding: '0.75rem 1.5rem',
+            cursor: 'pointer',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '0.5rem',
+            fontSize: '1rem'
+          }}
+        >
+          <LogOut size={18} />
+          Logout
+        </button>
+      </div>
+
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '2rem' }}>
+        <div style={{
+          backgroundColor: 'white',
+          borderRadius: '8px',
+          padding: '2rem',
+          boxShadow: '0 1px 3px rgba(0,0,0,0.1)'
+        }}>
+          <CLVInsights customerId={customerId} />
+        </div>
+
+        <div style={{
+          backgroundColor: 'white',
+          borderRadius: '8px',
+          padding: '2rem',
+          boxShadow: '0 1px 3px rgba(0,0,0,0.1)'
+        }}>
+          <PurchaseHistory customerId={customerId} />
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export default CustomerProfile;
+
+
+
+---------------------
+FILE: frontend/src/components/customer/PurchaseHistory.jsx
+---------------------
+import React, { useState, useEffect } from 'react';
+import { Package } from 'lucide-react';
+import { getCustomerPurchases } from '../../services/api';
+import Loading from '../common/Loading';
+
+const PurchaseHistory = ({ customerId }) => {
+  const [purchases, setPurchases] = useState([]);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    if (customerId) {
+      fetchPurchases();
+    }
+  }, [customerId]);
+
+  const fetchPurchases = async () => {
+    try {
+      const response = await getCustomerPurchases(customerId);
+      setPurchases(response.data);
+      setLoading(false);
+    } catch (error) {
+      console.error('Error fetching purchases:', error);
+      setLoading(false);
+    }
+  };
+
+  if (loading) return <Loading message="Loading purchase history..." />;
+
+  if (purchases.length === 0) {
+    return (
+      <div style={{
+        textAlign: 'center',
+        padding: '3rem',
+        color: '#666'
+      }}>
+        <Package size={48} style={{ margin: '0 auto 1rem', opacity: 0.5 }} />
+        <p>No purchases yet. Start shopping to see your history!</p>
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      <h3 style={{ marginBottom: '1rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+        <Package size={20} />
+        Purchase History ({purchases.length} purchases)
+      </h3>
+      
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+        {purchases.map((purchase) => (
+          <div
+            key={purchase.id}
+            style={{
+              border: '1px solid #e5e7eb',
+              borderRadius: '8px',
+              padding: '1rem',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center'
+            }}
+          >
+            <div>
+              <h4 style={{ margin: '0 0 0.5rem 0' }}>{purchase.product_name}</h4>
+              <p style={{ margin: 0, color: '#666', fontSize: '0.875rem' }}>
+                {new Date(purchase.purchase_date).toLocaleDateString('en-US', {
+                  year: 'numeric',
+                  month: 'long',
+                  day: 'numeric'
+                })}
+              </p>
+              <p style={{ margin: '0.25rem 0 0 0', color: '#666', fontSize: '0.875rem' }}>
+                Quantity: {purchase.quantity}
+              </p>
+            </div>
+            
+            <div style={{ textAlign: 'right' }}>
+              <p style={{ 
+                fontSize: '1.25rem', 
+                fontWeight: 'bold', 
+                color: '#2563eb',
+                margin: 0 
+              }}>
+                ${parseFloat(purchase.amount).toFixed(2)}
+              </p>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+};
+
+export default PurchaseHistory;
+
+
+
+---------------------
+FILE: frontend/src/components/customer/CLVInsights.jsx
+---------------------
+import React, { useState, useEffect } from 'react';
+import { Package } from 'lucide-react';
+import { getCustomerPurchases } from '../../services/api';
+import Loading from '../common/Loading';
+
+const PurchaseHistory = ({ customerId }) => {
+  const [purchases, setPurchases] = useState([]);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    if (customerId) {
+      fetchPurchases();
+    }
+  }, [customerId]);
+
+  const fetchPurchases = async () => {
+    try {
+      const response = await getCustomerPurchases(customerId);
+      setPurchases(response.data);
+      setLoading(false);
+    } catch (error) {
+      console.error('Error fetching purchases:', error);
+      setLoading(false);
+    }
+  };
+
+  if (loading) return <Loading message="Loading purchase history..." />;
+
+  if (purchases.length === 0) {
+    return (
+      <div style={{
+        textAlign: 'center',
+        padding: '3rem',
+        color: '#666'
+      }}>
+        <Package size={48} style={{ margin: '0 auto 1rem', opacity: 0.5 }} />
+        <p>No purchases yet. Start shopping to see your history!</p>
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      <h3 style={{ marginBottom: '1rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+        <Package size={20} />
+        Purchase History ({purchases.length} purchases)
+      </h3>
+      
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+        {purchases.map((purchase) => (
+          <div
+            key={purchase.id}
+            style={{
+              border: '1px solid #e5e7eb',
+              borderRadius: '8px',
+              padding: '1rem',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center'
+            }}
+          >
+            <div>
+              <h4 style={{ margin: '0 0 0.5rem 0' }}>{purchase.product_name}</h4>
+              <p style={{ margin: 0, color: '#666', fontSize: '0.875rem' }}>
+                {new Date(purchase.purchase_date).toLocaleDateString('en-US', {
+                  year: 'numeric',
+                  month: 'long',
+                  day: 'numeric'
+                })}
+              </p>
+              <p style={{ margin: '0.25rem 0 0 0', color: '#666', fontSize: '0.875rem' }}>
+                Quantity: {purchase.quantity}
+              </p>
+            </div>
+            
+            <div style={{ textAlign: 'right' }}>
+              <p style={{ 
+                fontSize: '1.25rem', 
+                fontWeight: 'bold', 
+                color: '#2563eb',
+                margin: 0 
+              }}>
+                ${parseFloat(purchase.amount).toFixed(2)}
+              </p>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+};
+
+export default PurchaseHistory;
+
+
+
+---------------------
+FILE: frontend/src/components/admin/Dashboard.jsx
+---------------------
+import React, { useState, useEffect } from 'react';
+import { RefreshCw, Trash2 } from 'lucide-react';
+import { getAllCustomers, getDashboard, triggerBatchUpdate } from '../../services/api';
+import CustomerList from './CustomerList';
+import Analytics from './Analytics';
+import Loading from '../common/Loading';
+
+const Dashboard = () => {
+  const [customers, setCustomers] = useState([]);
+  const [dashboardData, setDashboardData] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [updating, setUpdating] = useState(false);
+  const [resetting, setResetting] = useState(false);
+
+  useEffect(() => {
+    fetchData();
+  }, []);
+
+  const fetchData = async () => {
+    try {
+      setLoading(true);
+      const [customersRes, dashboardRes] = await Promise.all([
+        getAllCustomers(),
+        getDashboard()
+      ]);
+      setCustomers(customersRes.data);
+      setDashboardData(dashboardRes.data);
+      setLoading(false);
+    } catch (error) {
+      console.error('Error fetching dashboard data:', error);
+      setLoading(false);
+    }
+  };
+
+  const handleBatchUpdate = async () => {
+    if (!window.confirm('This will recalculate CLV predictions for all customers. Continue?')) {
+      return;
+    }
+
+    try {
+      setUpdating(true);
+      await triggerBatchUpdate();
+      alert('✅ Batch update completed successfully!');
+      await fetchData();
+      setUpdating(false);
+    } catch (error) {
+      alert('❌ Error during batch update. Please try again.');
+      console.error(error);
+      setUpdating(false);
+    }
+  };
+
+  const handleResetData = async () => {
+    if (!window.confirm('⚠️ WARNING: This will delete ALL customers, purchases, and CLV predictions, and reset product stock to initial values. This action CANNOT be undone!\n\nAre you absolutely sure?')) {
+      return;
+    }
+
+    if (!window.confirm('⚠️ FINAL CONFIRMATION: All customer data will be permanently deleted. Type YES in the next prompt to continue.')) {
+      return;
+    }
+
+    const confirmation = window.prompt('Type "DELETE ALL DATA" to confirm (case-sensitive):');
+    if (confirmation !== 'DELETE ALL DATA') {
+      alert('Reset cancelled. Data was not deleted.');
+      return;
+    }
+
+    try {
+      setResetting(true);
+      
+      const response = await fetch('http://localhost:5000/api/analytics/reset-data', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json'
+        }
+      });
+
+      const result = await response.json();
+      
+      if (result.status === 'success') {
+        alert(`✅ All data has been reset successfully!\n\n` +
+              `Customers: ${result.data.customers}\n` +
+              `Purchases: ${result.data.purchases}\n` +
+              `Predictions: ${result.data.predictions}\n` +
+              `Products stock has been reset.`);
+        await fetchData();
+      } else {
+        throw new Error(result.message || 'Reset failed');
+      }
+      
+      setResetting(false);
+    } catch (error) {
+      alert('❌ Error resetting data. Please try again or check console for details.');
+      console.error('Reset error:', error);
+      setResetting(false);
+    }
+  };
+
+  if (loading) return <Loading message="Loading dashboard..." />;
+
+  return (
+    <div style={{ padding: '2rem', maxWidth: '1400px', margin: '0 auto' }}>
+      <div style={{
+        display: 'flex',
+        justifyContent: 'space-between',
+        alignItems: 'center',
+        marginBottom: '2rem',
+        flexWrap: 'wrap',
+        gap: '1rem'
+      }}>
+        <h2 style={{ margin: 0 }}>Admin Dashboard</h2>
+        
+        <div style={{ display: 'flex', gap: '1rem', flexWrap: 'wrap' }}>
+          <button
+            onClick={handleBatchUpdate}
+            disabled={updating}
+            style={{
+              backgroundColor: '#2563eb',
+              color: 'white',
+              border: 'none',
+              borderRadius: '6px',
+              padding: '0.75rem 1.5rem',
+              cursor: updating ? 'wait' : 'pointer',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '0.5rem',
+              fontSize: '1rem',
+              fontWeight: '500',
+              transition: 'background-color 0.2s',
+              opacity: updating ? 0.7 : 1
+            }}
+            onMouseOver={(e) => {
+              if (!updating) e.currentTarget.style.backgroundColor = '#1d4ed8';
+            }}
+            onMouseOut={(e) => {
+              if (!updating) e.currentTarget.style.backgroundColor = '#2563eb';
+            }}
+          >
+            <RefreshCw 
+              size={18} 
+              style={{ animation: updating ? 'spin 1s linear infinite' : 'none' }}
+            />
+            {updating ? 'Updating...' : 'Batch Update CLV'}
+          </button>
+
+          <button
+            onClick={handleResetData}
+            disabled={resetting}
+            style={{
+              backgroundColor: resetting ? '#9ca3af' : '#ef4444',
+              color: 'white',
+              border: 'none',
+              borderRadius: '6px',
+              padding: '0.75rem 1.5rem',
+              cursor: resetting ? 'wait' : 'pointer',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '0.5rem',
+              fontSize: '1rem',
+              fontWeight: '500',
+              transition: 'background-color 0.2s',
+              opacity: resetting ? 0.7 : 1
+            }}
+            onMouseOver={(e) => {
+              if (!resetting) e.currentTarget.style.backgroundColor = '#dc2626';
+            }}
+            onMouseOut={(e) => {
+              if (!resetting) e.currentTarget.style.backgroundColor = '#ef4444';
+            }}
+          >
+            <Trash2 
+              size={18} 
+              style={{ animation: resetting ? 'spin 1s linear infinite' : 'none' }}
+            />
+            {resetting ? 'Resetting...' : 'Reset All Data'}
+          </button>
+        </div>
+      </div>
+
+      {/* Warning Banner for Reset */}
+      <div style={{
+        backgroundColor: '#fef3c7',
+        border: '1px solid #fbbf24',
+        borderRadius: '8px',
+        padding: '1rem',
+        marginBottom: '2rem',
+        display: 'flex',
+        alignItems: 'start',
+        gap: '0.75rem'
+      }}>
+        <div style={{
+          backgroundColor: '#f59e0b',
+          color: 'white',
+          borderRadius: '50%',
+          width: '24px',
+          height: '24px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          fontSize: '0.875rem',
+          fontWeight: 'bold',
+          flexShrink: 0
+        }}>
+          !
+        </div>
+        <div>
+          <p style={{ margin: 0, color: '#92400e', fontSize: '0.875rem', fontWeight: '500' }}>
+            <strong>Admin Tools:</strong> Use "Batch Update CLV" to recalculate predictions for all customers. 
+            Use "Reset All Data" only during development to clear the database and start fresh.
+          </p>
+        </div>
+      </div>
+
+      {dashboardData && (
+        <div style={{
+          backgroundColor: 'white',
+          borderRadius: '8px',
+          padding: '2rem',
+          marginBottom: '2rem',
+          boxShadow: '0 1px 3px rgba(0,0,0,0.1)'
+        }}>
+          <Analytics dashboardData={dashboardData} />
+        </div>
+      )}
+
+      <div style={{
+        backgroundColor: 'white',
+        borderRadius: '8px',
+        padding: '2rem',
+        boxShadow: '0 1px 3px rgba(0,0,0,0.1)'
+      }}>
+        <CustomerList customers={customers} />
+      </div>
+
+      <style>{`
+        @keyframes spin {
+          0% { transform: rotate(0deg); }
+          100% { transform: rotate(360deg); }
+        }
+      `}</style>
+    </div>
+  );
+};
+
+export default Dashboard;
+
+
+
+---------------------
+FILE: frontend/src/components/admin/CustomerList.jsx
+---------------------
+import React from 'react';
+import { Users, TrendingUp, TrendingDown, Minus } from 'lucide-react';
+
+const CustomerList = ({ customers }) => {
+  const getSegmentBadgeColor = (segment) => {
+    const colors = {
+      'Champions': '#10b981',
+      'Loyal Customers': '#3b82f6',
+      'Potential Loyalists': '#8b5cf6',
+      'New Customers': '#06b6d4',
+      'At Risk': '#f59e0b',
+      'Cant Lose Them': '#ef4444',
+      'Hibernating': '#6b7280',
+      'Need Attention': '#f97316'
+    };
+    return colors[segment] || '#9ca3af';
+  };
+
+  const getConfidenceIcon = (confidence) => {
+    if (confidence === 'High' || confidence === 'Very High') {
+      return <TrendingUp size={16} color="#10b981" />;
+    } else if (confidence === 'Low' || confidence === 'Very Low') {
+      return <TrendingDown size={16} color="#ef4444" />;
+    }
+    return <Minus size={16} color="#f59e0b" />;
+  };
+
+  return (
+    <div>
+      <h3 style={{ marginBottom: '1rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+        <Users size={20} />
+        All Customers ({customers.length})
+      </h3>
+
+      <div style={{ overflowX: 'auto' }}>
+        <table style={{
+          width: '100%',
+          borderCollapse: 'collapse',
+          backgroundColor: 'white',
+          borderRadius: '8px',
+          overflow: 'hidden'
+        }}>
+          <thead>
+            <tr style={{ backgroundColor: '#f3f4f6' }}>
+              <th style={{ padding: '1rem', textAlign: 'left', fontWeight: '600' }}>Customer</th>
+              <th style={{ padding: '1rem', textAlign: 'left', fontWeight: '600' }}>Segment</th>
+              <th style={{ padding: '1rem', textAlign: 'left', fontWeight: '600' }}>RFM Score</th>
+              <th style={{ padding: '1rem', textAlign: 'right', fontWeight: '600' }}>Predicted CLV</th>
+              <th style={{ padding: '1rem', textAlign: 'center', fontWeight: '600' }}>Confidence</th>
+              <th style={{ padding: '1rem', textAlign: 'left', fontWeight: '600' }}>Last Updated</th>
+            </tr>
+          </thead>
+          <tbody>
+            {customers.map((customer) => (
+              <tr
+                key={customer.id}
+                style={{
+                  borderTop: '1px solid #e5e7eb',
+                  transition: 'background-color 0.2s'
+                }}
+                onMouseOver={(e) => e.currentTarget.style.backgroundColor = '#f9fafb'}
+                onMouseOut={(e) => e.currentTarget.style.backgroundColor = 'white'}
+              >
+                <td style={{ padding: '1rem' }}>
+                  <div>
+                    <p style={{ margin: 0, fontWeight: '500' }}>{customer.name}</p>
+                    <p style={{ margin: '0.25rem 0 0 0', fontSize: '0.875rem', color: '#666' }}>
+                      {customer.email}
+                    </p>
+                  </div>
+                </td>
+                <td style={{ padding: '1rem' }}>
+                  {customer.rfm_score ? (
+                    <span style={{
+                      backgroundColor: getSegmentBadgeColor(customer.rfm_score?.split('-')[0]),
+                      color: 'white',
+                      padding: '0.25rem 0.75rem',
+                      borderRadius: '12px',
+                      fontSize: '0.75rem',
+                      fontWeight: '600'
+                    }}>
+                      {customer.rfm_score}
+                    </span>
+                  ) : (
+                    <span style={{ color: '#9ca3af', fontSize: '0.875rem' }}>No data</span>
+                  )}
+                </td>
+                <td style={{ padding: '1rem' }}>
+                  <p style={{ margin: 0, fontFamily: 'monospace' }}>
+                    {customer.rfm_score || 'N/A'}
+                  </p>
+                </td>
+                <td style={{ padding: '1rem', textAlign: 'right' }}>
+                  <p style={{ 
+                    margin: 0, 
+                    fontWeight: '600', 
+                    color: '#2563eb',
+                    fontSize: '1.125rem'
+                  }}>
+                    {customer.predicted_clv 
+                      ? `$${parseFloat(customer.predicted_clv).toFixed(2)}`
+                      : 'N/A'}
+                  </p>
+                </td>
+                <td style={{ padding: '1rem', textAlign: 'center' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.25rem' }}>
+                    {getConfidenceIcon(customer.confidence)}
+                    <span style={{ fontSize: '0.875rem' }}>
+                      {customer.confidence || 'N/A'}
+                    </span>
+                  </div>
+                </td>
+                <td style={{ padding: '1rem', fontSize: '0.875rem', color: '#666' }}>
+                  {customer.last_updated 
+                    ? new Date(customer.last_updated).toLocaleDateString()
+                    : 'Never'}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+};
+
+export default CustomerList;
+
+
+
+---------------------
+FILE: frontend/src/components/admin/Analytics.jsx
+---------------------
+import React from 'react';
+import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, PieChart, Pie, Cell } from 'recharts';
+
+const Analytics = ({ dashboardData }) => {
+  const segmentData = Object.entries(dashboardData.segments || {}).map(([key, value]) => ({
+    name: key.replace(/([A-Z])/g, ' $1').trim(),
+    value: value
+  }));
+
+  const COLORS = {
+    'champions': '#10b981',
+    'loyal': '#3b82f6',
+    'potential': '#8b5cf6',
+    'at risk': '#f59e0b',
+    'hibernating': '#6b7280'
+  };
+
+  return (
+    <div>
+      <h3 style={{ marginBottom: '1.5rem' }}>Customer Analytics</h3>
+
+      <div style={{
+        display: 'grid',
+        gridTemplateColumns: 'repeat(auto-fit, minmax(250px, 1fr))',
+        gap: '1rem',
+        marginBottom: '2rem'
+      }}>
+        <div style={{
+          backgroundColor: '#dbeafe',
+          borderRadius: '8px',
+          padding: '1.5rem'
+        }}>
+          <p style={{ margin: '0 0 0.5rem 0', color: '#1e40af', fontSize: '0.875rem' }}>
+            Total Customers
+          </p>
+          <p style={{ 
+            fontSize: '2rem', 
+            fontWeight: 'bold', 
+            margin: 0,
+            color: '#2563eb'
+          }}>
+            {dashboardData.total_customers || 0}
+          </p>
+        </div>
+
+        <div style={{
+          backgroundColor: '#dcfce7',
+          borderRadius: '8px',
+          padding: '1.5rem'
+        }}>
+          <p style={{ margin: '0 0 0.5rem 0', color: '#065f46', fontSize: '0.875rem' }}>
+            Total Predicted CLV
+          </p>
+          <p style={{ 
+            fontSize: '2rem', 
+            fontWeight: 'bold', 
+            margin: 0,
+            color: '#10b981'
+          }}>
+            ${dashboardData.total_predicted_clv || '0.00'}
+          </p>
+        </div>
+
+        <div style={{
+          backgroundColor: '#fef3c7',
+          borderRadius: '8px',
+          padding: '1.5rem'
+        }}>
+          <p style={{ margin: '0 0 0.5rem 0', color: '#92400e', fontSize: '0.875rem' }}>
+            Average CLV
+          </p>
+          <p style={{ 
+            fontSize: '2rem', 
+            fontWeight: 'bold', 
+            margin: 0,
+            color: '#f59e0b'
+          }}>
+            ${dashboardData.average_clv || '0.00'}
+          </p>
+        </div>
+      </div>
+
+      <div style={{
+        display: 'grid',
+        gridTemplateColumns: '1fr 1fr',
+        gap: '2rem',
+        marginTop: '2rem'
+      }}>
+        <div style={{
+          backgroundColor: 'white',
+          borderRadius: '8px',
+          padding: '1.5rem',
+          border: '1px solid #e5e7eb'
+        }}>
+          <h4 style={{ marginTop: 0 }}>Customer Segments Distribution</h4>
+          <ResponsiveContainer width="100%" height={300}>
+            <PieChart>
+              <Pie
+                data={segmentData}
+                dataKey="value"
+                nameKey="name"
+                cx="50%"
+                cy="50%"
+                outerRadius={100}
+                label
+              >
+                {segmentData.map((entry, index) => (
+                  <Cell 
+                    key={`cell-${index}`} 
+                    fill={COLORS[entry.name.toLowerCase()] || '#6b7280'} 
+                  />
+                ))}
+              </Pie>
+              <Tooltip />
+              <Legend />
+            </PieChart>
+          </ResponsiveContainer>
+        </div>
+
+        <div style={{
+          backgroundColor: 'white',
+          borderRadius: '8px',
+          padding: '1.5rem',
+          border: '1px solid #e5e7eb'
+        }}>
+          <h4 style={{ marginTop: 0 }}>Segment Breakdown</h4>
+          <ResponsiveContainer width="100%" height={300}>
+            <BarChart data={segmentData}>
+              <CartesianGrid strokeDasharray="3 3" />
+              <XAxis dataKey="name" angle={-45} textAnchor="end" height={80} />
+              <YAxis />
+              <Tooltip />
+              <Legend />
+              <Bar dataKey="value" fill="#2563eb" />
+            </BarChart>
+          </ResponsiveContainer>
+        </div>
+      </div>
+
+      {dashboardData.top_customers && dashboardData.top_customers.length > 0 && (
+        <div style={{
+          marginTop: '2rem',
+          backgroundColor: 'white',
+          borderRadius: '8px',
+          padding: '1.5rem',
+          border: '1px solid #e5e7eb'
+        }}>
+          <h4 style={{ marginTop: 0 }}>Top 10 Customers by Predicted CLV</h4>
+          <div style={{ overflowX: 'auto' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+              <thead>
+                <tr style={{ borderBottom: '2px solid #e5e7eb' }}>
+                  <th style={{ padding: '0.75rem', textAlign: 'left' }}>Rank</th>
+                  <th style={{ padding: '0.75rem', textAlign: 'left' }}>Customer ID</th>
+                  <th style={{ padding: '0.75rem', textAlign: 'left' }}>Segment</th>
+                  <th style={{ padding: '0.75rem', textAlign: 'right' }}>Predicted CLV</th>
+                </tr>
+              </thead>
+              <tbody>
+                {dashboardData.top_customers.map((customer, index) => (
+                  <tr key={customer.customer_id} style={{ borderBottom: '1px solid #e5e7eb' }}>
+                    <td style={{ padding: '0.75rem' }}>
+                      <span style={{
+                        backgroundColor: index < 3 ? '#fbbf24' : '#e5e7eb',
+                        color: index < 3 ? 'white' : '#374151',
+                        padding: '0.25rem 0.75rem',
+                        borderRadius: '12px',
+                        fontSize: '0.875rem',
+                        fontWeight: '600'
+                      }}>
+                        #{index + 1}
+                      </span>
+                    </td>
+                    <td style={{ padding: '0.75rem' }}>{customer.customer_id}</td>
+                    <td style={{ padding: '0.75rem' }}>{customer.rfm_score || 'N/A'}</td>
+                    <td style={{ 
+                      padding: '0.75rem', 
+                      textAlign: 'right',
+                      fontWeight: '600',
+                      color: '#2563eb'
+                    }}>
+                      ${parseFloat(customer.predicted_clv).toFixed(2)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+export default Analytics;
+
+
+
+---------------------
+FILE: frontend/src/services/api.js
+---------------------
+import axios from 'axios';
+
+const API_BASE_URL = process.env.REACT_APP_API_URL || 'http://localhost:5000/api';
+
+const api = axios.create({
+  baseURL: API_BASE_URL,
+  headers: {
+    'Content-Type': 'application/json',
+  },
+});
+
+// Customer APIs
+export const createCustomer = (data) => api.post('/customers', data);
+export const loginCustomer = (data) => api.post('/customers/login', data); // ADD THIS LINE
+export const getCustomer = (id) => api.get(`/customers/${id}`);
+export const getAllCustomers = () => api.get('/customers');
+export const getCustomerByEmail = (email) => api.get(`/customers/email/${email}`);
+
+// Product APIs
+export const getAllProducts = () => api.get('/products');
+export const getProduct = (id) => api.get(`/products/${id}`);
+export const createProduct = (data) => api.post('/products', data);
+
+// Purchase APIs
+export const createPurchase = (data) => api.post('/purchases', data);
+export const getCustomerPurchases = (customerId) => api.get(`/purchases/customer/${customerId}`);
+
+// Analytics APIs
+export const getCLVPrediction = (customerId) => api.get(`/analytics/clv/${customerId}`);
+export const getRFMScores = (customerId) => api.get(`/analytics/rfm/${customerId}`);
+export const getDashboard = () => api.get('/analytics/dashboard');
+export const triggerBatchUpdate = () => api.post('/analytics/batch/update');
+
+export default api;
+
+
+
+---------------------
+FILE: frontend/src/App.jsx
+---------------------
+import React from 'react';
+import { BrowserRouter as Router, Routes, Route } from 'react-router-dom';
+import Navbar from './components/common/Navbar';
+import ProductList from './components/shop/ProductList';
+import CustomerProfile from './components/customer/CustomerProfile';
+import Dashboard from './components/admin/Dashboard';
+import './App.css';
+
+function App() {
+  return (
+    <Router>
+      <div className="App">
+        <Navbar />
+        <Routes>
+          <Route path="/" element={<ProductList />} />
+          <Route path="/profile" element={<CustomerProfile />} />
+          <Route path="/admin" element={<Dashboard />} />
+        </Routes>
+      </div>
+    </Router>
+  );
+}
+
+export default App;
+
+
+
+---------------------
+FILE: frontend/src/App.css
+---------------------
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Oxygen',
+    'Ubuntu', 'Cantarell', 'Fira Sans', 'Droid Sans', 'Helvetica Neue',
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  background-color: #f9fafb;
+}
+
+.App {
+  min-height: 100vh;
+}
+
+code {
+  font-family: source-code-pro, Menlo, Monaco, Consolas, 'Courier New', monospace;
+}
+
+
+
+---------------------
+FILE: frontend/src/index.js
+---------------------
+
+import React from 'react';
+import ReactDOM from 'react-dom/client';
+import './App.css';
+import App from './App';
+
+const root = ReactDOM.createRoot(document.getElementById('root'));
+root.render(
+  <React.StrictMode>
+    <App />
+  </React.StrictMode>
+);
+
+
+
+---------------------
+FILE: frontend/package.json
+---------------------
+{
+  "name": "clv-frontend",
+  "version": "1.0.0",
+  "description": "Frontend for CLV prediction shopping app",
+  "private": true,
+  "dependencies": {
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0",
+    "react-router-dom": "^6.20.1",
+    "axios": "^1.6.2",
+    "recharts": "^2.10.3",
+    "lucide-react": "^0.294.0"
+  },
+  "scripts": {
+    "start": "react-scripts start",
+    "build": "react-scripts build",
+    "test": "react-scripts test",
+    "eject": "react-scripts eject"
+  },
+  "eslintConfig": {
+    "extends": [
+      "react-app"
+    ]
+  },
+  "browserslist": {
+    "production": [
+      ">0.2%",
+      "not dead",
+      "not op_mini all"
+    ],
+    "development": [
+      "last 1 chrome version",
+      "last 1 firefox version",
+      "last 1 safari version"
+    ]
+  },
+  "devDependencies": {
+    "react-scripts": "5.0.1"
+  }
+}
+
+
+
+
+---------------------
+FILE: frontend/.env
+---------------------
+
+REACT_APP_API_URL=http://localhost:5000/api
+
+
+
+
+---------------------
+FILE: database/schema.sql
+---------------------
+-- Drop tables if they exist
+DROP TABLE IF EXISTS clv_predictions CASCADE;
+DROP TABLE IF EXISTS purchases CASCADE;
+DROP TABLE IF EXISTS products CASCADE;
+DROP TABLE IF EXISTS customers CASCADE;
+
+-- Customers table
+CREATE TABLE customers (
+    id SERIAL PRIMARY KEY,
+    name VARCHAR(255) NOT NULL,
+    email VARCHAR(255) UNIQUE NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Products table
+CREATE TABLE products (
+    id SERIAL PRIMARY KEY,
+    name VARCHAR(255) NOT NULL,
+    description TEXT,
+    price DECIMAL(10, 2) NOT NULL,
+    stock INTEGER DEFAULT 0,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Purchases table
+CREATE TABLE purchases (
+    id SERIAL PRIMARY KEY,
+    customer_id INTEGER REFERENCES customers(id) ON DELETE CASCADE,
+    product_id INTEGER REFERENCES products(id),
+    quantity INTEGER DEFAULT 1,
+    amount DECIMAL(10, 2) NOT NULL,
+    purchase_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- CLV Predictions table
+CREATE TABLE clv_predictions (
+    id SERIAL PRIMARY KEY,
+    customer_id INTEGER REFERENCES customers(id) ON DELETE CASCADE UNIQUE,
+    recency DECIMAL(10, 2),
+    frequency INTEGER,
+    monetary DECIMAL(10, 2),
+    rfm_score VARCHAR(10),
+    r_score INTEGER,
+    f_score INTEGER,
+    m_score INTEGER,
+    predicted_transactions DECIMAL(10, 2),
+    predicted_avg_value DECIMAL(10, 2),
+    predicted_clv DECIMAL(10, 2),
+    confidence VARCHAR(50),
+    is_reliable BOOLEAN DEFAULT FALSE,
+    last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Indexes for better query performance
+CREATE INDEX idx_purchases_customer ON purchases(customer_id);
+CREATE INDEX idx_purchases_date ON purchases(purchase_date);
+CREATE INDEX idx_clv_customer ON clv_predictions(customer_id);
+
+-- Insert sample products
+INSERT INTO products (name, description, price, stock) VALUES
+('Laptop', 'High-performance laptop', 999.99, 50),
+('Smartphone', 'Latest model smartphone', 699.99, 100),
+('Headphones', 'Wireless noise-canceling headphones', 199.99, 200),
+('Tablet', '10-inch tablet', 399.99, 75),
+('Smart Watch', 'Fitness tracking smartwatch', 299.99, 150),
+('Camera', 'Digital camera with 4K video', 599.99, 40),
+('Gaming Console', 'Next-gen gaming console', 499.99, 60),
+('Monitor', '27-inch 4K monitor', 449.99, 80),
+('Keyboard', 'Mechanical gaming keyboard', 129.99, 120),
+('Mouse', 'Wireless gaming mouse', 79.99, 150);
+
+
+
+---------------------
+FILE: docker-compose.yml
+---------------------
+```yaml
+version: '3.8'
+
+services:
+  postgres:
+    image: postgres:15
+    environment:
+      POSTGRES_DB: clv_shopping_db
+      POSTGRES_USER: clvuser
+      POSTGRES_PASSWORD: clvpassword
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./database/schema.sql:/docker-entrypoint-initdb.d/schema.sql
+
+  backend:
+    build: ./backend
+    ports:
+      - "5000:5000"
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: clv_shopping_db
+      DB_USER: clvuser
+      DB_PASSWORD: clvpassword
+      ML_SERVICE_URL: http://ml-service:5001
+    depends_on:
+      - postgres
+    command: npm run dev
+
+  ml-service:
+    build: ./ml-service
+    ports:
+      - "5001:5001"
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: clv_shopping_db
+      DB_USER: clvuser
+      DB_PASSWORD: clvpassword
+      FLASK_PORT: 5001
+    depends_on:
+      - postgres
+    command: python src/app.py
+
+  scheduler:
+    build: ./ml-service
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: clv_shopping_db
+      DB_USER: clvuser
+      DB_PASSWORD: clvpassword
+      BATCH_SCHEDULE_HOURS: 24
+    depends_on:
+      - postgres
+      - ml-service
+    command: python src/scheduler.py
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "3000:3000"
+    environment:
+      REACT_APP_API_URL: http://localhost:5000/api
+    depends_on:
+      - backend
+    command: npm start
+
+volumes:
+  postgres_data:
+```
+
+
+
+---------------------
+FILE: README.md
+---------------------
+# Customer Lifetime Value (CLV) Prediction App
+# this version has working custom trained models
+#this has seprate login and register a users 
+#this is clear data button on admin panel
+A full-stack web application that predicts customer lifetime value using RFM analysis with BG/NBD and Gamma-Gamma models.
+
+## 📁 Project Structure
+
+```
+clv-shopping-app/
+├── backend/
+│   ├── src/
+│   │   ├── config/
+│   │   │   └── database.js
+│   │   ├── models/
+│   │   │   ├── Customer.js
+│   │   │   ├── Product.js
+│   │   │   ├── Purchase.js
+│   │   │   └── CLVPrediction.js
+│   │   ├── routes/
+│   │   │   ├── customers.js
+│   │   │   ├── products.js
+│   │   │   ├── purchases.js
+│   │   │   └── analytics.js
+│   │   ├── controllers/
+│   │   │   ├── customerController.js
+│   │   │   ├── productController.js
+│   │   │   ├── purchaseController.js
+│   │   │   └── analyticsController.js
+│   │   ├── middleware/
+│   │   │   └── errorHandler.js
+│   │   └── server.js
+│   ├── package.json
+│   └── .env
+│
+├── mlservice/
+│   ├── online_retail.csv                 
+│   ├── pretrained_models/                
+│   │   ├── bgf_model.pkl
+│   │   ├── ggf_model.pkl
+│   │   └── model_stats.pkl
+│   ├── src/
+│   │   ├── models/
+│   │   │   ├── rfm_calculator.py
+│   │   │   ├── clv_predictor.py
+│   │   │   ├── model_trainer.py
+│   │   │   └── pretrained_clv_predictor.py   
+│   │   ├── utils/
+│   │   │   ├── data_processor.py
+│   │   │   └── database.py
+│   │   ├── scripts/                      
+│   │   │   └── train_pretrained_model.py
+│   │   ├── app.py
+│   │   └── scheduler.py
+│   ├── requirements.txt
+│   └── .env
+│
+├── frontend/
+│   ├── public/
+│   │   └── index.html
+│   ├── src/
+│   │   ├── components/
+│   │   │   ├── common/
+│   │   │   │   ├── Navbar.jsx
+│   │   │   │   └── Loading.jsx
+│   │   │   ├── shop/
+│   │   │   │   ├── ProductList.jsx
+│   │   │   │   ├── ProductCard.jsx
+│   │   │   │   └── Cart.jsx
+│   │   │   ├── customer/
+│   │   │   │   ├── CustomerProfile.jsx
+│   │   │   │   ├── PurchaseHistory.jsx
+│   │   │   │   └── CLVInsights.jsx
+│   │   │   └── admin/
+│   │   │       ├── Dashboard.jsx
+│   │   │       ├── CustomerList.jsx
+│   │   │       └── Analytics.jsx
+│   │   ├── services/
+│   │   │   └── api.js
+│   │   ├── App.jsx
+│   │   ├── App.css
+│   │   └── index.js
+│   ├── package.json
+│   └── .env
+│
+├── database/
+│   └── schema.sql
+│
+├── docker-compose.yml
+└── README.md
+
+```
+
+## 🚀 Quick Start
+
+### Prerequisites
+- Node.js (v16+)
+- Python (v3.8+)
+- PostgreSQL (v12+)
+- npm or yarn
+
+### 1. Database Setup
+
+```bash
+# Create PostgreSQL database
+createdb clv_shopping_db
+
+# Run schema
+psql -d clv_shopping_db -f database/schema.sql
+```
+
+### 2. Backend Setup
+
+```bash
+cd backend
+npm install
+
+# Create .env file
+cat > .env << EOF
+PORT=5000
+DB_HOST=localhost
+DB_PORT=5432
+DB_NAME=clv_shopping_db
+DB_USER=your_username
+DB_PASSWORD=your_password
+ML_SERVICE_URL=http://localhost:5001
+NODE_ENV=development
+EOF
+
+# Start backend
+npm run dev
+```
+
+### 3. ML Service Setup
+
+```bash
+cd ml-service
+python -m venv venv
+source venv/bin/activate  # On Windows: venv\Scripts\activate
+
+pip install -r requirements.txt
+
+# Create .env file
+cat > .env << EOF
+DB_HOST=localhost
+DB_PORT=5432
+DB_NAME=clv_shopping_db
+DB_USER=your_username
+DB_PASSWORD=your_password
+FLASK_PORT=5001
+BATCH_SCHEDULE_HOURS=24
+MIN_PURCHASES_FOR_PREDICTION=3
+EOF
+
+# Start ML service
+python src/app.py
+
+# In another terminal, start scheduler
+python src/scheduler.py
+```
+
+### 4. Frontend Setup
+
+```bash
+cd frontend
+npm install
+
+# Create .env file
+cat > .env << EOF
+REACT_APP_API_URL=http://localhost:5000/api
+EOF
+
+# Start frontend
+npm start
+```
+
+The app will be available at `http://localhost:3000`
+
+## 📊 Features
+
+### Customer Features
+- Browse products and add to cart
+- Make purchases
+- View purchase history
+- See personalized CLV predictions and RFM scores
+- Receive insights on shopping behavior
+
+### Admin Features
+- View all customers with RFM segmentation
+- Analyze CLV predictions across customer base
+- Monitor high-value customers
+- Track customer segments (Champions, Loyal, At Risk, etc.)
+
+### ML Features
+- **BG/NBD Model**: Predicts expected number of future transactions
+- **Gamma-Gamma Model**: Predicts average transaction value
+- **CLV Calculation**: Combines both models for lifetime value prediction
+- **RFM Scoring**: Recency, Frequency, Monetary analysis (1-5 scale)
+- **Batch Processing**: Automatic daily recalculation of predictions
+- **Data Quality Checks**: Shows reliability warnings for insufficient data
+
+## 🏗️ Architecture
+
+### Data Flow
+
+1. **Purchase Flow**:
+   - Customer makes purchase → Node.js backend → PostgreSQL
+   - Purchase data stored with timestamp and amount
+
+2. **Prediction Flow** (On-Demand):
+   - User requests CLV → Node.js → Python ML Service
+   - ML Service fetches purchase history → Calculates RFM → Runs BG/NBD & Gamma-Gamma
+   - Returns prediction with confidence level → Cached in database
+
+3. **Batch Processing**:
+   - Scheduler runs every 24 hours
+   - Recalculates predictions for all customers with sufficient data
+   - Updates CLV predictions table
+
+### Database Schema
+
+**customers**: id, name, email, created_at  
+**products**: id, name, description, price, stock  
+**purchases**: id, customer_id, product_id, amount, purchase_date  
+**clv_predictions**: id, customer_id, recency, frequency, monetary, rfm_score, predicted_transactions, predicted_avg_value, predicted_clv, confidence, last_updated
+
+## 🔧 API Endpoints
+
+### Customers
+- `POST /api/customers` - Create customer
+- `GET /api/customers/:id` - Get customer details
+- `GET /api/customers` - List all customers
+
+### Products
+- `GET /api/products` - List all products
+- `POST /api/products` - Create product (admin)
+
+### Purchases
+- `POST /api/purchases` - Record purchase
+- `GET /api/purchases/customer/:id` - Get customer purchase history
+
+### Analytics
+- `GET /api/analytics/clv/:customerId` - Get CLV prediction for customer
+- `GET /api/analytics/rfm/:customerId` - Get RFM scores
+- `GET /api/analytics/dashboard` - Get admin dashboard data
+
+### ML Service (Internal)
+- `POST /predict/clv` - Calculate CLV for customer
+- `POST /calculate/rfm` - Calculate RFM scores
+- `POST /batch/update` - Trigger batch prediction update
+
+## 📈 ML Models Explained
+
+### RFM Analysis
+- **Recency (R)**: Days since last purchase (lower = better)
+- **Frequency (F)**: Number of purchases (higher = better)
+- **Monetary (M)**: Average order value (higher = better)
+- Each scored 1-5, combined into segments
+
+### BG/NBD Model
+- Predicts future purchase frequency
+- Accounts for customer "death" (churning)
+- Outputs: Expected transactions in next period
+
+### Gamma-Gamma Model
+- Predicts average transaction value
+- Assumes monetary value varies around customer's average
+- Outputs: Expected average order value
+
+### CLV Formula
+```
+CLV = (Expected Transactions) × (Expected Avg Order Value) × (Profit Margin)
+```
+
+## ⚙️ Configuration
+
+### Minimum Data Requirements
+- Default: 3 purchases minimum for reliable predictions
+- Configurable in ML service `.env` as `MIN_PURCHASES_FOR_PREDICTION`
+- Shows warning if below threshold
+
+### Batch Processing
+- Default: Runs every 24 hours
+- Configurable in ML service `.env` as `BATCH_SCHEDULE_HOURS`
+
+### Model Parameters
+Edit `ml-service/src/models/clv_predictor.py` to adjust:
+- Prediction time period (default: 12 months)
+- Discount rate
+- Profit margin assumptions
+
+## 🧪 Testing
+
+```bash
+# Backend tests
+cd backend
+npm test
+
+# ML Service tests
+cd ml-service
+pytest
+
+# Frontend tests
+cd frontend
+npm test
+```
+
+## 📦 Docker Deployment (Optional)
+
+```bash
+# Build and run all services
+docker-compose up -d
+
+# Check logs
+docker-compose logs -f
+
+# Stop services
+docker-compose down
+```
+
+## 🔐 Security Considerations
+
+- Add authentication (JWT) for production
+- Implement rate limiting
+- Use environment variables for secrets
+- Enable CORS properly for production domains
+- Hash sensitive data
+- Implement input validation
+
+## 📝 Next Steps
+
+1. Add authentication system
+2. Implement product recommendations based on CLV
+3. Add email notifications for high-value customers
+4. Create automated marketing campaigns for different segments
+5. Add A/B testing framework
+6. Implement real-time analytics dashboard
+7. Add export functionality for reports
+
+## 🐛 Troubleshooting
+
+### Database Connection Issues
+- Verify PostgreSQL is running: `pg_isready`
+- Check credentials in `.env` files
+- Ensure database exists: `psql -l`
+
+### ML Service Issues
+- Verify Python version: `python --version`
+- Check if lifetimes package installed: `pip show lifetimes`
+- Review logs for model fitting errors
+
+### Frontend Issues
+- Clear browser cache
+- Check console for API errors
+- Verify backend URL in `.env`
+
+## 📚 Resources
+
+- [Lifetimes Package Documentation](https://lifetimes.readthedocs.io/)
+- [BG/NBD Model Paper](http://www.brucehardie.com/papers/018/fader_et_al_mksc_05.pdf)
+- [RFM Analysis Guide](https://www.kaggle.com/code/jihyeseo/rfm-analysis-and-customer-segmentation)
+
+---
+
+
+

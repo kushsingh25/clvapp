@@ -105,15 +105,32 @@ def calculate_rfm_scores(rfm_df):
     
     df = rfm_df.copy()
     
-    # Calculate quintiles (lower recency is better, higher frequency/monetary is better)
-    df['r_score'] = pd.qcut(df['recency'], q=5, labels=[5, 4, 3, 2, 1], duplicates='drop')
-    df['f_score'] = pd.qcut(df['frequency'].rank(method='first'), q=5, labels=[1, 2, 3, 4, 5], duplicates='drop')
-    df['m_score'] = pd.qcut(df['monetary'].rank(method='first'), q=5, labels=[1, 2, 3, 4, 5], duplicates='drop')
-    
-    # Convert to int
-    df['r_score'] = df['r_score'].astype(int)
-    df['f_score'] = df['f_score'].astype(int)
-    df['m_score'] = df['m_score'].astype(int)
+    # For small datasets (less than 5 customers), use simpler scoring
+    if len(df) < 5:
+        # Simple percentile-based scoring for small datasets
+        df['r_score'] = score_column(df['recency'], ascending=False)  # Lower recency is better
+        df['f_score'] = score_column(df['frequency'], ascending=True)  # Higher frequency is better
+        df['m_score'] = score_column(df['monetary'], ascending=True)  # Higher monetary is better
+    else:
+        # Use quintiles for larger datasets with duplicate handling
+        try:
+            df['r_score'] = pd.qcut(df['recency'], q=5, labels=[5, 4, 3, 2, 1], duplicates='drop')
+            df['r_score'] = df['r_score'].astype(int)
+        except ValueError:
+            # Fallback if qcut fails
+            df['r_score'] = score_column(df['recency'], ascending=False)
+        
+        try:
+            df['f_score'] = pd.qcut(df['frequency'].rank(method='first'), q=5, labels=[1, 2, 3, 4, 5], duplicates='drop')
+            df['f_score'] = df['f_score'].astype(int)
+        except ValueError:
+            df['f_score'] = score_column(df['frequency'], ascending=True)
+        
+        try:
+            df['m_score'] = pd.qcut(df['monetary'].rank(method='first'), q=5, labels=[1, 2, 3, 4, 5], duplicates='drop')
+            df['m_score'] = df['m_score'].astype(int)
+        except ValueError:
+            df['m_score'] = score_column(df['monetary'], ascending=True)
     
     # Create RFM score string
     df['rfm_score'] = df['r_score'].astype(str) + df['f_score'].astype(str) + df['m_score'].astype(str)
@@ -122,6 +139,37 @@ def calculate_rfm_scores(rfm_df):
     df['segment'] = df.apply(assign_segment, axis=1)
     
     return df
+
+def score_column(series, ascending=True):
+    """
+    Score a column on a 1-5 scale using percentile-based method
+    
+    Args:
+        series: pandas Series to score
+        ascending: If True, higher values get higher scores. If False, lower values get higher scores.
+        
+    Returns:
+        pandas Series with scores from 1-5
+    """
+    if len(series.unique()) == 1:
+        # All values are the same
+        return pd.Series([3] * len(series), index=series.index)
+    
+    # Calculate percentile ranks
+    if ascending:
+        percentiles = series.rank(pct=True)
+    else:
+        percentiles = (1 - series.rank(pct=True))
+    
+    # Convert percentiles to 1-5 scores
+    scores = pd.cut(
+        percentiles,
+        bins=[0, 0.2, 0.4, 0.6, 0.8, 1.0],
+        labels=[1, 2, 3, 4, 5],
+        include_lowest=True
+    )
+    
+    return scores.astype(int)
 
 def assign_segment(row):
     """Assign customer segment based on RFM scores"""
@@ -143,4 +191,3 @@ def assign_segment(row):
         return 'Cant Lose Them'
     else:
         return 'Need Attention'
-

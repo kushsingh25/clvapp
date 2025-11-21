@@ -1,11 +1,12 @@
+// frontend/src/components/admin/Analytics.jsx
 import React from 'react';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, PieChart, Pie, Cell } from 'recharts';
 
 const Analytics = ({ dashboardData }) => {
   const segmentData = Object.entries(dashboardData.segments || {}).map(([key, value]) => ({
     name: key.replace(/([A-Z])/g, ' $1').trim(),
-    value: value
-  }));
+    value: value || 0
+  })).filter(item => item.value > 0); // Filter out zero values for cleaner charts
 
   const COLORS = {
     'champions': '#10b981',
@@ -13,6 +14,24 @@ const Analytics = ({ dashboardData }) => {
     'potential': '#8b5cf6',
     'at risk': '#f59e0b',
     'hibernating': '#6b7280'
+  };
+
+  // Helper function to safely format currency
+  const formatCurrency = (value) => {
+    const num = parseFloat(value);
+    if (isNaN(num) || value === null || value === undefined) {
+      return '$0.00';
+    }
+    return `$${num.toFixed(2)}`;
+  };
+
+  // Helper function to safely format CLV for table
+  const formatCLV = (value) => {
+    const num = parseFloat(value);
+    if (isNaN(num) || value === null || value === undefined) {
+      return 'N/A';
+    }
+    return `$${num.toFixed(2)}`;
   };
 
   return (
@@ -57,7 +76,7 @@ const Analytics = ({ dashboardData }) => {
             margin: 0,
             color: '#10b981'
           }}>
-            ${dashboardData.total_predicted_clv || '0.00'}
+            {formatCurrency(dashboardData.total_predicted_clv)}
           </p>
         </div>
 
@@ -75,67 +94,83 @@ const Analytics = ({ dashboardData }) => {
             margin: 0,
             color: '#f59e0b'
           }}>
-            ${dashboardData.average_clv || '0.00'}
+            {formatCurrency(dashboardData.average_clv)}
           </p>
         </div>
       </div>
 
-      <div style={{
-        display: 'grid',
-        gridTemplateColumns: '1fr 1fr',
-        gap: '2rem',
-        marginTop: '2rem'
-      }}>
+      {/* Show message if no segment data */}
+      {segmentData.length === 0 ? (
         <div style={{
-          backgroundColor: 'white',
+          backgroundColor: '#f3f4f6',
           borderRadius: '8px',
-          padding: '1.5rem',
-          border: '1px solid #e5e7eb'
+          padding: '2rem',
+          textAlign: 'center',
+          marginBottom: '2rem'
         }}>
-          <h4 style={{ marginTop: 0 }}>Customer Segments Distribution</h4>
-          <ResponsiveContainer width="100%" height={300}>
-            <PieChart>
-              <Pie
-                data={segmentData}
-                dataKey="value"
-                nameKey="name"
-                cx="50%"
-                cy="50%"
-                outerRadius={100}
-                label
-              >
-                {segmentData.map((entry, index) => (
-                  <Cell 
-                    key={`cell-${index}`} 
-                    fill={COLORS[entry.name.toLowerCase()] || '#6b7280'} 
-                  />
-                ))}
-              </Pie>
-              <Tooltip />
-              <Legend />
-            </PieChart>
-          </ResponsiveContainer>
+          <p style={{ margin: 0, color: '#6b7280' }}>
+            No customer segments available yet. CLV predictions will appear after customers make purchases 
+            and you run "Batch Update CLV".
+          </p>
         </div>
+      ) : (
+        <div style={{
+          display: 'grid',
+          gridTemplateColumns: '1fr 1fr',
+          gap: '2rem',
+          marginTop: '2rem'
+        }}>
+          <div style={{
+            backgroundColor: 'white',
+            borderRadius: '8px',
+            padding: '1.5rem',
+            border: '1px solid #e5e7eb'
+          }}>
+            <h4 style={{ marginTop: 0 }}>Customer Segments Distribution</h4>
+            <ResponsiveContainer width="100%" height={300}>
+              <PieChart>
+                <Pie
+                  data={segmentData}
+                  dataKey="value"
+                  nameKey="name"
+                  cx="50%"
+                  cy="50%"
+                  outerRadius={100}
+                  label={({ name, value }) => `${name}: ${value}`}
+                >
+                  {segmentData.map((entry, index) => (
+                    <Cell 
+                      key={`cell-${index}`} 
+                      fill={COLORS[entry.name.toLowerCase()] || '#6b7280'} 
+                    />
+                  ))}
+                </Pie>
+                <Tooltip />
+                <Legend />
+              </PieChart>
+            </ResponsiveContainer>
+          </div>
 
-        <div style={{
-          backgroundColor: 'white',
-          borderRadius: '8px',
-          padding: '1.5rem',
-          border: '1px solid #e5e7eb'
-        }}>
-          <h4 style={{ marginTop: 0 }}>Segment Breakdown</h4>
-          <ResponsiveContainer width="100%" height={300}>
-            <BarChart data={segmentData}>
-              <CartesianGrid strokeDasharray="3 3" />
-              <XAxis dataKey="name" angle={-45} textAnchor="end" height={80} />
-              <YAxis />
-              <Tooltip />
-              <Legend />
-              <Bar dataKey="value" fill="#2563eb" />
-            </BarChart>
-          </ResponsiveContainer>
+          <div style={{
+            backgroundColor: 'white',
+            borderRadius: '8px',
+            padding: '1.5rem',
+            border: '1px solid #e5e7eb'
+          }}>
+            <h4 style={{ marginTop: 0 }}>Segment Breakdown</h4>
+            <ResponsiveContainer width="100%" height={300}>
+              <BarChart data={segmentData}>
+                <CartesianGrid strokeDasharray="3 3" />
+                <XAxis dataKey="name" angle={-45} textAnchor="end" height={80} />
+                <YAxis />
+                <Tooltip />
+                <Legend />
+                <Bar dataKey="value" fill="#2563eb" />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
         </div>
-      </div>
+      )}
 
       {dashboardData.top_customers && dashboardData.top_customers.length > 0 && (
         <div style={{
@@ -157,7 +192,9 @@ const Analytics = ({ dashboardData }) => {
                 </tr>
               </thead>
               <tbody>
-                {dashboardData.top_customers.map((customer, index) => (
+                {dashboardData.top_customers
+                  .filter(customer => customer.predicted_clv !== null && !isNaN(parseFloat(customer.predicted_clv)))
+                  .map((customer, index) => (
                   <tr key={customer.customer_id} style={{ borderBottom: '1px solid #e5e7eb' }}>
                     <td style={{ padding: '0.75rem' }}>
                       <span style={{
@@ -179,10 +216,17 @@ const Analytics = ({ dashboardData }) => {
                       fontWeight: '600',
                       color: '#2563eb'
                     }}>
-                      ${parseFloat(customer.predicted_clv).toFixed(2)}
+                      {formatCLV(customer.predicted_clv)}
                     </td>
                   </tr>
                 ))}
+                {dashboardData.top_customers.filter(c => c.predicted_clv !== null && !isNaN(parseFloat(c.predicted_clv))).length === 0 && (
+                  <tr>
+                    <td colSpan={4} style={{ padding: '1.5rem', textAlign: 'center', color: '#6b7280' }}>
+                      No CLV predictions available yet. Run "Batch Update CLV" to calculate predictions.
+                    </td>
+                  </tr>
+                )}
               </tbody>
             </table>
           </div>

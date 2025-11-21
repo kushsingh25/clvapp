@@ -2,11 +2,13 @@ import pandas as pd
 from models.clv_predictor import CLVPredictor
 from utils.database import fetch_all_purchases, get_all_customer_ids, save_clv_prediction
 
+from .pretrained_clv_predictor import PretrainedCLVPredictor
+
 class ModelTrainer:
     """Batch process CLV predictions for all customers"""
     
     def __init__(self):
-        self.predictor = CLVPredictor()
+        self.predictor = PretrainedCLVPredictor(use_pretrained=True)
     
     def batch_update_predictions(self):
         """Update CLV predictions for all customers"""

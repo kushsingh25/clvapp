@@ -1,5 +1,7 @@
 # Customer Lifetime Value (CLV) Prediction App
-
+# this version has working custom trained models
+#this has seprate login and register a users 
+#this is clear data button on admin panel
 A full-stack web application that predicts customer lifetime value using RFM analysis with BG/NBD and Gamma-Gamma models.
 
 ## 📁 Project Structure
@@ -31,15 +33,23 @@ clv-shopping-app/
 │   ├── package.json
 │   └── .env
 │
-├── ml-service/
+├── mlservice/
+│   ├── online_retail.csv                 
+│   ├── pretrained_models/                
+│   │   ├── bgf_model.pkl
+│   │   ├── ggf_model.pkl
+│   │   └── model_stats.pkl
 │   ├── src/
 │   │   ├── models/
 │   │   │   ├── rfm_calculator.py
 │   │   │   ├── clv_predictor.py
-│   │   │   └── model_trainer.py
+│   │   │   ├── model_trainer.py
+│   │   │   └── pretrained_clv_predictor.py   
 │   │   ├── utils/
 │   │   │   ├── data_processor.py
 │   │   │   └── database.py
+│   │   ├── scripts/                      
+│   │   │   └── train_pretrained_model.py
 │   │   ├── app.py
 │   │   └── scheduler.py
 │   ├── requirements.txt
@@ -78,6 +88,7 @@ clv-shopping-app/
 │
 ├── docker-compose.yml
 └── README.md
+
 ```
 
 ## 🚀 Quick Start

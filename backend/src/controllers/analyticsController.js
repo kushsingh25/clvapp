@@ -2,6 +2,7 @@
 const axios = require('axios');
 const Purchase = require('../models/Purchase');
 const CLVPrediction = require('../models/CLVPrediction');
+const pool = require('../config/database');
 
 const ML_SERVICE_URL = process.env.ML_SERVICE_URL || 'http://localhost:5001';
 
@@ -104,3 +105,50 @@ exports.triggerBatchUpdate = async (req, res, next) => {
   }
 };
 
+
+//adding this in 2.1 
+
+exports.resetAllData = async (req, res, next) => {
+  try {
+    // Clear all user data
+    await pool.query('TRUNCATE TABLE clv_predictions CASCADE');
+    await pool.query('TRUNCATE TABLE purchases CASCADE');
+    await pool.query('TRUNCATE TABLE customers CASCADE');
+    
+    // Reset product stock
+    await pool.query(`
+      UPDATE products SET stock = CASE 
+        WHEN name = 'Laptop' THEN 50
+        WHEN name = 'Smartphone' THEN 100
+        WHEN name = 'Headphones' THEN 200
+        WHEN name = 'Tablet' THEN 75
+        WHEN name = 'Smart Watch' THEN 150
+        WHEN name = 'Camera' THEN 40
+        WHEN name = 'Gaming Console' THEN 60
+        WHEN name = 'Monitor' THEN 80
+        WHEN name = 'Keyboard' THEN 120
+        WHEN name = 'Mouse' THEN 150
+        ELSE stock
+      END
+    `);
+    
+    // Get counts
+    const customerCount = await pool.query('SELECT COUNT(*) FROM customers');
+    const purchaseCount = await pool.query('SELECT COUNT(*) FROM purchases');
+    const predictionCount = await pool.query('SELECT COUNT(*) FROM clv_predictions');
+    const products = await pool.query('SELECT name, stock FROM products ORDER BY id');
+    
+    res.json({
+      status: 'success',
+      message: 'All data reset successfully',
+      data: {
+        customers: customerCount.rows[0].count,
+        purchases: purchaseCount.rows[0].count,
+        predictions: predictionCount.rows[0].count,
+        products: products.rows
+      }
+    });
+  } catch (error) {
+    next(error);
+  }
+};

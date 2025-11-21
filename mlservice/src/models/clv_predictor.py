@@ -10,10 +10,16 @@ from models.rfm_calculator import RFMCalculator
 
 MIN_PURCHASES = int(os.getenv('MIN_PURCHASES_FOR_PREDICTION', 3))
 
+"""get the value and in case of failuer value is 3"""
+
 class CLVPredictor:
     """Predict Customer Lifetime Value using BG/NBD and Gamma-Gamma models"""
     
-    def __init__(self, prediction_period_months=12):
+    def __init__(self, prediction_period_months=None):
+        # Read from environment variable or use default
+        if prediction_period_months is None:
+            prediction_period_months = int(os.getenv('PREDICTION_PERIOD_MONTHS', 12))
+        
         self.prediction_period_months = prediction_period_months
         self.bgf_model = None
         self.ggf_model = None

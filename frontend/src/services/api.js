@@ -11,6 +11,7 @@ const api = axios.create({
 
 // Customer APIs
 export const createCustomer = (data) => api.post('/customers', data);
+export const loginCustomer = (data) => api.post('/customers/login', data); // ADD THIS LINE
 export const getCustomer = (id) => api.get(`/customers/${id}`);
 export const getAllCustomers = () => api.get('/customers');
 export const getCustomerByEmail = (email) => api.get(`/customers/email/${email}`);
@@ -31,4 +32,3 @@ export const getDashboard = () => api.get('/analytics/dashboard');
 export const triggerBatchUpdate = () => api.post('/analytics/batch/update');
 
 export default api;
-
